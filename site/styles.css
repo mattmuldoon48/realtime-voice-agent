@@ -243,18 +243,18 @@ h2 > span, h2 em { color: #718070; font-style: normal; }
 .footer-row nav { display: flex; gap: 24px; margin-left: auto; font-size: 11px; }
 .footer-row nav a { display: inline-flex; align-items: center; gap: 9px; }
 
-/* Time-bounded decorative motion: never telemetry, never an endless loop. */
+/* Continuous illustrative signal motion; reduced-motion preferences disable it below. */
 .hero-copy, .hero-summary, .signal-board { animation: arrive 700ms ease-out both; }
 .hero-summary { animation-delay: 100ms; }
 .signal-board { animation-delay: 180ms; }
-.wave-bars > path { animation: voice-level 1.7s ease-in-out 2; }
+.wave-bars > path { animation: voice-level 1.7s ease-in-out infinite; }
 .wave-bars > path:nth-child(2n) { animation-duration: 2.1s; animation-delay: -.7s; }
 .wave-bars > path:nth-child(3n) { animation-delay: -1.2s; }
 .response-wave .wave-bars > path { animation-direction: reverse; animation-delay: -.4s; }
-.core-orbit { animation: core-turn 4.5s ease-in-out; }
+.core-orbit { animation: core-turn 4.5s ease-in-out infinite; }
 .inner-orbit { animation-direction: reverse; }
-.stream-wire::after, .signal-arrow::after { animation: signal-travel 2s ease-in-out 2; }
-.diagram-route i { animation: route-pulse 3.5s ease-out; }
+.stream-wire::after, .signal-arrow::after { animation: signal-travel 2s ease-in-out infinite; }
+.diagram-route i { animation: route-pulse 3.5s ease-out infinite; }
 .diagram-route:nth-child(2) i { animation-delay: .25s; }
 .diagram-route:nth-child(3) i { animation-delay: .5s; }
 .diagram-route:nth-child(4) i { animation-delay: .75s; }

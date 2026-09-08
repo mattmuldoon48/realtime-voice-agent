@@ -3,119 +3,125 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f8f7f4">
+    <meta name="theme-color" content="#f3f1e9">
     <meta name="color-scheme" content="only light">
     <meta name="description" content="Call an AI voice agent to explore travel, history, healthcare navigation, or financial concepts in a live demo powered by Twilio and Amazon Nova 2 Sonic.">
     <meta property="og:title" content="Real-Time AI Voice Agent">
     <meta property="og:description" content="Try a live speech-to-speech AI demo with four personas you can reach by phone.">
     <meta property="og:type" content="website">
-    <title>Real-Time AI Voice Agent | A conversation away</title>
+    <title>Real-Time AI Voice Agent | Matt Muldoon</title>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to content</a>
+    <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"></path></symbol>
+        <symbol id="icon-phone" viewBox="0 0 24 24"><path d="m8 3 3 5-3 2a15 15 0 0 0 6 6l2-3 5 3-1 4c-.2.7-1 1-2 1A18 18 0 0 1 3 6c0-1 .3-1.8 1-2l4-1Z"></path></symbol>
+        <symbol id="icon-care" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"></path><circle cx="12" cy="12" r="10"></circle></symbol>
+        <symbol id="icon-finance" viewBox="0 0 24 24"><path d="M4 19V9m8 10V4m8 15v-7M2 22h20"></path></symbol>
+        <symbol id="icon-travel" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="m16 8-2.5 5.5L8 16l2.5-5.5L16 8Z"></path></symbol>
+        <symbol id="icon-history" viewBox="0 0 24 24"><path d="m2 8 10-5 10 5H2Zm3 3v7m7-7v7m7-7v7M2 21h20"></path></symbol>
+      </defs>
+    </svg>
     <header class="site-header" id="top">
       <div class="container header-row">
         <a class="brand" href="#top" aria-label="Real-Time AI Voice Agent home">
           <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 13v6m5-11v16m6-20v24m6-19v14m5-10v6"></path></svg>
-          <span>voice<span class="brand-dot">.</span></span>
-          <span class="brand-caption">AN AI EXPERIMENT</span>
+          <span>VOICE<span class="brand-divider">/</span>SYSTEMS</span>
+          <span class="brand-caption">BY MATT MULDOON</span>
         </a>
         <nav aria-label="Primary navigation">
-          <a href="#personas">Meet the agents</a>
-          <a href="#how-it-works">How it works</a>
-          <a href="#architecture">Under the hood</a>
+          <a href="#personas">Personas</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#engineering">Engineering</a>
         </nav>
-        <a class="header-source" href="https://github.com/mattmuldoon48/realtime-voice-agent" target="_blank" rel="noreferrer">View source <span aria-hidden="true">↗</span></a>
+        <a class="header-source" href="https://github.com/mattmuldoon48/realtime-voice-agent" target="_blank" rel="noreferrer">View GitHub <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a>
       </div>
     </header>
 
     <main id="main-content">
       <section class="hero" aria-labelledby="hero-title">
-        <div class="container hero-layout">
-          <div class="hero-copy">
-            <div class="eyebrow"><span class="status-dot" aria-hidden="true"></span> A LIVE AI VOICE DEMO</div>
-            <h1 id="hero-title">Give AI<br><em>a call.</em></h1>
-            <p class="hero-lede">Call from any phone to explore a topic with an AI voice agent. Choose from four personas and talk without installing an app or creating an account.</p>
-            <div class="hero-actions">
-              <a class="button button-primary" href="tel:+12675738471">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 3 3 5-3 2a15 15 0 0 0 6 6l2-3 5 3-1 4c-.2.7-1 1-2 1A18 18 0 0 1 3 6c0-1 .3-1.8 1-2l4-1Z"></path></svg>
-                Call Live Demo <span aria-hidden="true">↗</span>
-              </a>
-              <a class="number-link" href="tel:+12675738471">(267) 573-8471<span>The public demo number</span></a>
+        <div class="container">
+          <div class="hero-layout">
+            <div class="hero-copy">
+              <div class="eyebrow"><span class="section-index">PROJECT 01</span> REAL-TIME AI VOICE AGENT</div>
+              <h1 id="hero-title">Call an AI.<br><span>Have a real conversation.</span></h1>
             </div>
-            <div class="hero-note"><svg class="detail-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 6v6l4 2"></path></svg> Up to 5 minutes <span class="note-divider">/</span> Four personas to explore</div>
+            <div class="hero-summary">
+              <p class="hero-lede">A phone call, carried through a full-duplex audio pipeline to Amazon Nova 2 Sonic. Choose a persona and talk to the system I built.</p>
+              <div class="hero-actions">
+                <a class="button button-primary" href="tel:+12675738471"><svg class="icon" aria-hidden="true"><use href="#icon-phone"></use></svg> Call Live Demo</a>
+                <a class="button button-outline" href="#architecture">Explore architecture <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a>
+              </div>
+              <a class="number-link" href="tel:+12675738471">(267) 573-8471 <span>Up to 5 minutes · No signup</span></a>
+            </div>
           </div>
 
-          <div class="voice-art" role="img" aria-label="Abstract violet voice orb with an illustrative audio waveform. This is artwork, not a live call.">
-            <div class="orbit orbit-one"></div>
-            <div class="orbit orbit-two"></div>
-            <span class="orbit-dot dot-one"></span><span class="orbit-dot dot-two"></span>
-            <div class="art-label art-label-top"><span class="status-dot"></span> BUILT FOR CONVERSATION</div>
-            <div class="voice-orb">
-              <svg class="orb-wave" viewBox="0 0 280 120" aria-hidden="true">
-                <path d="M14 55v10"></path><path d="M26 46v28"></path>
-                <path d="M38 40v40"></path><path d="M50 55v10"></path>
-                <path d="M62 29v62"></path><path d="M74 44v32"></path>
-                <path d="M86 14v92"></path><path d="M98 39v42"></path>
-                <path d="M110 31v58"></path><path d="M122 9v102"></path>
-                <path d="M134 41v38"></path><path d="M146 26v68"></path>
-                <path d="M158 8v104"></path><path d="M170 42v36"></path>
-                <path d="M182 25v70"></path><path d="M194 50v20"></path>
-                <path d="M206 38v44"></path><path d="M218 48v24"></path>
-                <path d="M230 55v10"></path><path d="M242 58v4"></path>
-              </svg>
+          <figure class="signal-board" aria-labelledby="signal-board-title">
+            <figcaption class="board-heading"><span id="signal-board-title"><span class="board-dot" aria-hidden="true"></span> THE CONVERSATION CIRCUIT</span><span>FIG. 01 <span class="board-heading-divider">/</span> ILLUSTRATIVE SIGNAL FLOW</span></figcaption>
+            <div class="circuit">
+              <div class="circuit-phone">
+                <span class="circuit-step">01 / CALL</span>
+                <div class="phone-drawing" aria-hidden="true"><svg viewBox="0 0 80 116"><rect x="15" y="3" width="50" height="108" rx="12"></rect><path d="M33 12h14M34 101h12"></path><circle cx="40" cy="53" r="17"></circle><path d="M32 49v8m8-13v18m8-13v8"></path></svg></div>
+                <strong>Your phone</strong><small>G.711 μ-law / 8 kHz</small>
+              </div>
+              <div class="circuit-stream">
+                <span class="circuit-step">02 / STREAM</span>
+                <div class="wave-label"><span>CALLER AUDIO</span><span class="stream-direction">→</span></div>
+                <svg class="signal-wave caller-wave" viewBox="0 0 360 70" preserveAspectRatio="none" aria-hidden="true">
+                  <path class="wave-baseline" d="M0 35h360"></path>
+                  <g class="wave-bars"><path d="M6 31v8M18 27v16M30 20v30M42 29v12M54 15v40M66 24v22"></path><path d="M78 9v52M90 20v30M102 14v42M114 4v62M126 18v34M138 27v16"></path><path d="M150 21v28M162 12v46M174 25v20M186 16v38M198 7v56M210 21v28"></path><path d="M222 28v14M234 14v42M246 4v62M258 19v32M270 27v16M282 22v26"></path><path d="M294 14v42M306 25v20M318 28v14M330 31v8M342 30v10M354 32v6"></path></g>
+                </svg>
+                <div class="stream-components"><span><i aria-hidden="true"></i> Twilio</span><span class="stream-wire" aria-hidden="true"></span><span>FastAPI <i aria-hidden="true"></i></span></div>
+                <svg class="signal-wave response-wave" viewBox="0 0 360 54" preserveAspectRatio="none" aria-hidden="true">
+                  <path class="wave-baseline" d="M0 27h360"></path>
+                  <g class="wave-bars"><path d="M6 25v4M18 23v8M30 19v16M42 12v30M54 20v14M66 17v20"></path><path d="M78 6v42M90 15v24M102 20v14M114 11v32M126 5v44M138 18v18"></path><path d="M150 21v12M162 13v28M174 19v16M186 7v40M198 16v22M210 22v10"></path><path d="M222 18v18M234 11v32M246 19v16M258 22v10M270 16v22M282 10v34"></path><path d="M294 19v16M306 22v10M318 17v20M330 23v8M342 24v6M354 25v4"></path></g>
+                </svg>
+                <div class="wave-label response-label"><span>VOICE RESPONSE</span><span class="stream-direction">←</span></div>
+              </div>
+              <div class="circuit-model">
+                <span class="circuit-step">03 / INFER</span>
+                <div class="model-core"><div class="core-orbit" aria-hidden="true"></div><div class="core-orbit inner-orbit" aria-hidden="true"></div><svg class="core-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 13v6m6-11v16m6-20v24m6-19v14m6-10v6"></path></svg><strong>Nova 2 Sonic</strong><small>AMAZON BEDROCK</small></div>
+                <span class="model-contract">Speech in / speech out</span>
+              </div>
+              <div class="circuit-personas">
+                <span class="circuit-step">04 / PERSONA</span>
+                <ul class="route-bus" aria-label="Four personas on the shared runtime">
+                  <li class="diagram-route care"><span class="route-digit">1</span><span>Care Coordinator</span><i aria-hidden="true"></i></li>
+                  <li class="diagram-route finance"><span class="route-digit">2</span><span>Financial Services<br>Assistant</span><i aria-hidden="true"></i></li>
+                  <li class="diagram-route travel"><span class="route-digit">3</span><span>Travel Concierge</span><i aria-hidden="true"></i></li>
+                  <li class="diagram-route history"><span class="route-digit">4</span><span>History Guide</span><i aria-hidden="true"></i></li>
+                </ul>
+              </div>
             </div>
-            <div class="floating-note note-hello"><svg class="detail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6m5-10v14m6-17v20m5-13v6"></path></svg> Interrupt anytime</div>
-            <div class="floating-note note-response"><svg class="detail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 3 7 7 3-7 3-3 7-3-7-7-3 7-3Z"></path></svg> Responds by voice</div>
-            <div class="art-caption"><span class="caption-line"></span> TWO-WAY AUDIO <span class="caption-line"></span></div>
-          </div>
-        </div>
-        <div class="container hero-bottom">
-          <span>A VOICE-TO-VOICE EXPERIMENT BY <a href="https://github.com/mattmuldoon48" target="_blank" rel="noreferrer">MATT MULDOON <span aria-hidden="true">↗</span></a></span>
-          <a href="#personas">Find your conversation <span aria-hidden="true">↓</span></a>
+            <div class="board-footer"><span><span class="legend-line caller-legend" aria-hidden="true"></span> CALLER <span class="legend-line response-legend" aria-hidden="true"></span> AGENT</span><span>Full-duplex audio · One selected persona per call</span><a href="#personas">Explore the routes <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div>
+          </figure>
+          <div class="hero-bottom"><span>BUILT BY <a href="https://github.com/mattmuldoon48" target="_blank" rel="noreferrer">MATT MULDOON</a></span><span>Python / FastAPI / Twilio / Amazon Nova 2 Sonic</span><a href="https://github.com/mattmuldoon48/realtime-voice-agent" target="_blank" rel="noreferrer">Inspect the source <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div>
         </div>
       </section>
 
       <section class="personas-section section-space" id="personas" aria-labelledby="personas-title">
         <span id="routing" class="anchor-target" aria-hidden="true"></span>
         <div class="container">
-          <header class="section-heading">
-            <div><div class="eyebrow"><span class="section-index">01 /</span> THE PERSONAS</div><h2 id="personas-title">Choose your <em>conversation</em></h2></div>
-            <p>The phone menu lets you select an agent based on what you’d like to discuss.</p>
-          </header>
-          <ol class="persona-grid">
-            <li class="persona-card care">
-              <div class="card-top"><span class="persona-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></span><span class="key-label">PRESS <b>1</b></span></div>
-              <h3>Care Coordinator</h3>
-              <p>Prepare questions for an upcoming appointment and work through practical follow-up steps.</p>
-              <div class="conversation-prompt"><span>TRY ASKING</span><p>“How should I prepare for a checkup?”</p></div>
-              <div class="card-bottom">Guidance, not a diagnosis</div>
-            </li>
-            <li class="persona-card finance">
-              <div class="card-top"><span class="persona-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17V9m7 8V4m7 13v-6M3 21h18"></path></svg></span><span class="key-label">PRESS <b>2</b></span></div>
-              <h3>Financial Services Assistant</h3>
-              <p>Get plain-language explanations of financial concepts and help deciding what to ask a service provider.</p>
-              <div class="conversation-prompt"><span>TRY ASKING</span><p>“How does compound interest work?”</p></div>
-              <div class="card-bottom">Education, not account access</div>
-            </li>
-            <li class="persona-card travel">
-              <div class="card-top"><span class="persona-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="m16 8-2.5 5.5L8 16l2.5-5.5L16 8Z"></path></svg></span><span class="key-label">PRESS <b>3</b></span></div>
-              <h3>Travel Concierge</h3>
-              <p>Talk through destinations, transport, and activities to shape a trip around your interests and schedule.</p>
-              <div class="conversation-prompt"><span>TRY ASKING</span><p>“What would you recommend for three days in Lisbon?”</p></div>
-              <div class="card-bottom">Inspiration, not bookings</div>
-            </li>
-            <li class="persona-card history">
-              <div class="card-top"><span class="persona-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 8 9-5 9 5H3Zm2 3v7m5-7v7m4-7v7m5-7v7M3 21h18"></path></svg></span><span class="key-label">PRESS <b>4</b></span></div>
-              <h3>History Guide</h3>
-              <p>Explore historical events and everyday life, including where the evidence leaves room for debate.</p>
-              <div class="conversation-prompt"><span>TRY ASKING</span><p>“What was everyday life like in ancient Rome?”</p></div>
-              <div class="card-bottom">Context, with uncertainty noted</div>
-            </li>
-          </ol>
-          <p class="persona-footnote"><span aria-hidden="true">↳</span> Each persona uses its own versioned prompt within the same real-time audio pipeline.</p>
+          <header class="section-heading"><div><div class="eyebrow"><span class="section-index">01 /</span> CONFIGURABLE PERSONAS</div><h2 id="personas-title">A shared runtime<br><span>for four distinct personas.</span></h2></div><p>Each route loads a versioned prompt from DynamoDB. The audio pipeline stays the same. Select a persona to explore what it can do.</p></header>
+          <div class="persona-explorer">
+            <fieldset class="persona-switches"><legend>Explore a persona</legend>
+              <label class="persona-switch care"><input type="radio" name="persona" id="persona-care" value="care" checked><span class="switch-key">01</span><svg class="persona-icon" aria-hidden="true"><use href="#icon-care"></use></svg><span>Care Coordinator<small>Appointment preparation</small></span><span class="selection-light" aria-hidden="true"></span></label>
+              <label class="persona-switch finance"><input type="radio" name="persona" id="persona-finance" value="finance"><span class="switch-key">02</span><svg class="persona-icon" aria-hidden="true"><use href="#icon-finance"></use></svg><span>Financial Services Assistant<small>Financial concepts</small></span><span class="selection-light" aria-hidden="true"></span></label>
+              <label class="persona-switch travel"><input type="radio" name="persona" id="persona-travel" value="travel"><span class="switch-key">03</span><svg class="persona-icon" aria-hidden="true"><use href="#icon-travel"></use></svg><span>Travel Concierge<small>Itinerary planning</small></span><span class="selection-light" aria-hidden="true"></span></label>
+              <label class="persona-switch history"><input type="radio" name="persona" id="persona-history" value="history"><span class="switch-key">04</span><svg class="persona-icon" aria-hidden="true"><use href="#icon-history"></use></svg><span>History Guide<small>Historical context</small></span><span class="selection-light" aria-hidden="true"></span></label>
+            </fieldset>
+            <div class="persona-details" aria-live="polite" aria-atomic="true">
+              <article class="persona-detail care" id="detail-care"><div class="detail-top"><span class="eyebrow">ROUTE 01 / CARE COORDINATOR</span><svg class="detail-emblem" aria-hidden="true"><use href="#icon-care"></use></svg></div><h3>Go into your next appointment<br>with better questions.</h3><p>Prepare questions for an upcoming appointment and work through practical follow-up steps.</p><blockquote><span>TRY ASKING</span>“How should I prepare for a checkup?”</blockquote><div class="detail-bottom"><span>General guidance only.<br>No diagnosis or access to medical records.</span><a href="tel:+12675738471">Call, then press <b>1</b><svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div></article>
+              <article class="persona-detail finance" id="detail-finance"><div class="detail-top"><span class="eyebrow">ROUTE 02 / FINANCIAL SERVICES</span><svg class="detail-emblem" aria-hidden="true"><use href="#icon-finance"></use></svg></div><h3>Get past the jargon<br>and understand the idea.</h3><p>Get plain-language explanations of financial concepts and help deciding what to ask a service provider.</p><blockquote><span>TRY ASKING</span>“How does compound interest work?”</blockquote><div class="detail-bottom"><span>Educational explanations only.<br>No account access or personalized advice.</span><a href="tel:+12675738471">Call, then press <b>2</b><svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div></article>
+              <article class="persona-detail travel" id="detail-travel"><div class="detail-top"><span class="eyebrow">ROUTE 03 / TRAVEL CONCIERGE</span><svg class="detail-emblem" aria-hidden="true"><use href="#icon-travel"></use></svg></div><h3>Work out the shape<br>of your next trip.</h3><p>Talk through destinations, transport, and activities to shape a trip around your interests and schedule.</p><blockquote><span>TRY ASKING</span>“What would you recommend for three days in Lisbon?”</blockquote><div class="detail-bottom"><span>Planning help, not a booking service.<br>Check current prices and availability.</span><a href="tel:+12675738471">Call, then press <b>3</b><svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div></article>
+              <article class="persona-detail history" id="detail-history"><div class="detail-top"><span class="eyebrow">ROUTE 04 / HISTORY GUIDE</span><svg class="detail-emblem" aria-hidden="true"><use href="#icon-history"></use></svg></div><h3>Follow a question<br>into another era.</h3><p>Explore historical events and everyday life, including where the evidence leaves room for debate.</p><blockquote><span>TRY ASKING</span>“What was everyday life like in ancient Rome?”</blockquote><div class="detail-bottom"><span>Evidence-aware explanations.<br>Uncertainty and disputed accounts noted.</span><a href="tel:+12675738471">Call, then press <b>4</b><svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div></article>
+            </div>
+            <div class="shared-runtime"><span class="runtime-connection" aria-hidden="true"></span><strong>SHARED RUNTIME</strong><span>Versioned prompts</span><span>Same audio conversion</span><span>Per-call session isolation</span></div>
+          </div>
+          <p class="persona-footnote">This selector previews the personas. Choose your actual agent using your phone keypad after calling.</p>
         </div>
       </section>
 
@@ -132,38 +138,40 @@
 
       <section class="architecture-section section-space" id="architecture" aria-labelledby="architecture-title">
         <div class="container">
-          <header class="section-heading">
-            <div><div class="eyebrow"><span class="section-index">03 /</span> UNDER THE HOOD</div><h2 id="architecture-title">How the <em>audio moves</em></h2></div>
-            <p>A full-duplex pipeline streams your audio to Amazon Nova 2 Sonic and carries its spoken response back through Twilio.</p>
-          </header>
-          <div class="signal-path" role="img" aria-label="Phone audio travels bidirectionally through Twilio Media Streams and the FastAPI runtime to Amazon Nova 2 Sonic. DynamoDB and CloudWatch support the runtime.">
-            <div class="signal-node"><span class="node-number">01 / YOU</span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"></rect><path d="M10 18h4"></path></svg><strong>Your phone</strong><small>μ-law · 8 kHz</small></div>
-            <span class="signal-arrow" aria-hidden="true">↔</span>
-            <div class="signal-node"><span class="node-number">02 / CONNECTION</span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 8h1m6 0h1m-8 8h1m6 0h1" stroke-width="3"></path></svg><strong>Twilio</strong><small>Media Streams · WSS</small></div>
-            <span class="signal-arrow" aria-hidden="true">↔</span>
-            <div class="signal-node runtime-node"><span class="node-number">03 / ORCHESTRATION</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6-6 6 6 6m6-12 6 6-6 6m-2-15-2 18"></path></svg><strong>FastAPI runtime</strong><small>Auth · audio · sessions</small></div>
-            <span class="signal-arrow" aria-hidden="true">↔</span>
-            <div class="signal-node"><span class="node-number">04 / INTELLIGENCE</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 2.8 7.2L22 12l-7.2 2.8L12 22l-2.8-7.2L2 12l7.2-2.8L12 2Z"></path></svg><strong>Nova 2 Sonic</strong><small>PCM · 16 kHz in / 24 kHz out</small></div>
+          <header class="section-heading"><div><div class="eyebrow"><span class="section-index">03 /</span> SYSTEM ARCHITECTURE</div><h2 id="architecture-title">Follow the audio.</h2></div><p>Each boundary has a job. Audio streams in both directions while persistence and telemetry run in bounded background workers.</p></header>
+          <div class="architecture-drawing">
+            <div class="architecture-caption"><span>FIG. 02 / THE MEDIA PATH</span><span>SELECT A COMPONENT FOR DETAILS</span></div>
+            <div class="signal-path">
+              <details class="signal-node"><summary><span class="node-number">01 / INPUT</span><svg class="node-icon" aria-hidden="true"><use href="#icon-phone"></use></svg><strong>Phone</strong><small>G.711 μ-law · 8 kHz</small><span class="expand-mark" aria-hidden="true"></span></summary><p>Your voice enters through an ordinary phone call. No browser microphone or client app is required.</p></details>
+              <span class="signal-arrow" aria-hidden="true"><svg viewBox="0 0 30 24"><path d="M2 8h26m-4-4 4 4-4 4M28 16H2m4-4-4 4 4 4"></path></svg></span>
+              <details class="signal-node"><summary><span class="node-number">02 / TRANSPORT</span><svg class="node-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M8 8h.1m7.9 0h.1M8 16h.1m7.9 0h.1" stroke-width="3"></path></svg><strong>Twilio</strong><small>Media Streams · WSS</small><span class="expand-mark" aria-hidden="true"></span></summary><p>Signed webhooks handle admission and keypad selection. Media Streams carry the call audio over a WebSocket.</p></details>
+              <span class="signal-arrow" aria-hidden="true"><svg viewBox="0 0 30 24"><path d="M2 8h26m-4-4 4 4-4 4M28 16H2m4-4-4 4 4 4"></path></svg></span>
+              <details class="signal-node runtime-node"><summary><span class="node-number">03 / ORCHESTRATION</span><svg class="node-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18"></path></svg><strong>FastAPI</strong><small>Auth · codecs · sessions</small><span class="expand-mark" aria-hidden="true"></span></summary><p>CallSession owns audio conversion, bounded queues, interruption handling, and cleanup for each call.</p></details>
+              <span class="signal-arrow" aria-hidden="true"><svg viewBox="0 0 30 24"><path d="M2 8h26m-4-4 4 4-4 4M28 16H2m4-4-4 4 4 4"></path></svg></span>
+              <details class="signal-node"><summary><span class="node-number">04 / MODEL</span><svg class="node-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m5-8v12m4-15v18m4-15v12m5-8v4"></path></svg><strong>Nova 2 Sonic</strong><small>PCM · 16 kHz in / 24 kHz out</small><span class="expand-mark" aria-hidden="true"></span></summary><p>Amazon Bedrock provides the speech-to-speech model. A selected persona prompt guides its conversation.</p></details>
+            </div>
+            <div class="support-path"><span class="support-source">FROM THE FASTAPI RUNTIME</span><div class="support-services"><div><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"></ellipse><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"></path></svg><strong>DynamoDB</strong><span>Persona configuration<br>Session lifecycle</span></div><div><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5m0 14h18M6 15l4-5 4 3 6-9"></path></svg><strong>CloudWatch</strong><span>Redacted logs<br>Metrics and alarms</span></div></div><span class="support-note">Off the media path</span></div>
           </div>
-          <div class="architecture-meta"><span><span aria-hidden="true">↳</span> BACKED BY <strong>DynamoDB</strong> + <strong>CloudWatch</strong></span><a href="https://github.com/mattmuldoon48/realtime-voice-agent/blob/main/docs/architecture.md" target="_blank" rel="noreferrer">Explore the architecture <span aria-hidden="true">↗</span></a></div>
-          <div class="engineering-grid" id="engineering">
-            <article><svg class="feature-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18m-4-4 4 4-4 4M21 16H3m4-4-4 4 4 4"></path></svg><h3>Handling interruptions</h3><p>Audio flows in both directions, and the runtime clears queued playback when you interrupt the agent.</p></article>
-            <article><svg class="feature-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect><path d="M14 6h4v4M6 14v4h4"></path></svg><h3>Per-call isolation</h3><p>Each call owns its session, bounded queues, and cleanup so one conversation doesn’t block another.</p></article>
-            <article><svg class="feature-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z"></path><path d="m8 12 3 3 5-6"></path></svg><h3>Safeguards for a public demo</h3><p>Requests are authenticated before admission checks apply caller and capacity limits, with calls capped at five minutes.</p></article>
+          <a class="architecture-document" href="https://github.com/mattmuldoon48/realtime-voice-agent/blob/main/docs/architecture.md" target="_blank" rel="noreferrer">Read the architecture and design tradeoffs <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a>
+          <div class="engineering-header" id="engineering"><div class="eyebrow"><span class="section-index">04 /</span> ENGINEERING DECISIONS</div><h2>What makes the demo hold up.</h2></div>
+          <div class="engineering-grid">
+            <article><span class="engineering-number">01</span><h3>Interruption is part of the protocol.</h3><p>When the caller speaks over the agent, the runtime clears stale playback rather than letting queued audio talk over them.</p></article>
+            <article><span class="engineering-number">02</span><h3>State belongs to the call.</h3><p>Each CallSession owns its queues, resamplers, tasks, and cleanup. Persistence and telemetry stay outside the real-time media path.</p></article>
+            <article><span class="engineering-number">03</span><h3>A public number needs limits.</h3><p>Signature validation, caller and capacity checks, rolling budgets, and a five-minute cap constrain access and resource use.</p></article>
           </div>
-          <div class="stack-line" id="stack"><span>THE STACK</span><p>Python <b>·</b> FastAPI <b>·</b> Twilio <b>·</b> Amazon Bedrock <b>·</b> DynamoDB <b>·</b> CloudWatch <b>·</b> ECS / Fargate <b>·</b> AWS CDK</p></div>
+          <div class="stack-line" id="stack"><span>BUILT WITH</span><p>Python · FastAPI · Twilio · Amazon Bedrock · DynamoDB · CloudWatch · ECS / Fargate · AWS CDK</p><a href="https://github.com/mattmuldoon48/realtime-voice-agent" target="_blank" rel="noreferrer">View GitHub <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div>
         </div>
       </section>
 
       <section class="closing-section" aria-labelledby="closing-title">
-        <div class="container closing-layout"><div class="eyebrow">TRY IT FOR YOURSELF</div><h2 id="closing-title">Curious how <em>it sounds?</em></h2><p>Pick a topic from the menu and see where the conversation goes.</p><a class="button button-primary" href="tel:+12675738471">Call Live Demo <span aria-hidden="true">↗</span></a><a class="closing-number" href="tel:+12675738471">(267) 573-8471</a><span class="closing-note">Inbound calls only · 5-minute sessions · Standard call rates may apply</span></div>
+        <div class="container closing-layout"><div><div class="eyebrow">EXPERIENCE THE SYSTEM</div><h2 id="closing-title">Try it with a question<br>of your own.</h2><p>Call the number, choose a persona, and hear the pipeline at work.</p></div><div class="closing-actions"><a class="button button-primary" href="tel:+12675738471"><svg class="icon" aria-hidden="true"><use href="#icon-phone"></use></svg> Call Live Demo</a><a class="closing-number" href="tel:+12675738471">(267) 573-8471</a><span class="closing-note">Inbound calls only · 5-minute sessions<br>Standard call rates may apply</span></div></div>
       </section>
     </main>
 
     <footer class="site-footer">
       <div class="container">
         <div class="privacy-note"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z"></path><path d="M12 8v5m0 3v.1"></path></svg><p><strong>A quick note before you call.</strong> This is a portfolio demonstration only. Do not provide real medical, financial, authentication, account, or other sensitive personal information.</p></div>
-        <div class="footer-row"><a class="brand" href="#top"><span>voice<span class="brand-dot">.</span></span></a><p>Real-Time AI Voice Agent <span>/</span> Built by Matt Muldoon</p><nav aria-label="Footer navigation"><a href="https://github.com/mattmuldoon48/realtime-voice-agent" target="_blank" rel="noreferrer">GitHub ↗</a><a href="#top">Back to top ↑</a></nav></div>
+        <div class="footer-row"><a class="brand" href="#top"><span>VOICE<span class="brand-divider">/</span>SYSTEMS</span></a><p>Real-Time AI Voice Agent <span>/</span> Built by Matt Muldoon</p><nav aria-label="Footer navigation"><a href="https://github.com/mattmuldoon48/realtime-voice-agent" target="_blank" rel="noreferrer">GitHub <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a><a href="#top">Back to top</a></nav></div>
       </div>
     </footer>
   </body>

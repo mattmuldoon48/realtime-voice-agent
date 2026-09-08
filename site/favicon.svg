@@ -1,4 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Voice waveform">
-  <rect width="64" height="64" rx="18" fill="#6943c8"/>
+  <rect width="64" height="64" rx="12" fill="#ad452d"/>
   <path d="M13 27v10m9-19v28m10-36v44m10-35v26m9-18v10" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="4"/>
 </svg>

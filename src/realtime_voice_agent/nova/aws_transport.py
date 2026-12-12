@@ -22,11 +22,12 @@ from smithy_aws_core.identity import (
     AWSCredentialsResolver,
     ContainerCredentialsResolver,
     IdentityChain,
+    IMDSCredentialsResolver,
 )
 from smithy_http.aio.crt import AWSCRTHTTPClient
 from smithy_http.aio.interfaces import HTTPClient
 
-from realtime_voice_agent.config import NovaRuntimeConfig
+from realtime_voice_agent.config import ConfigurationError, NovaRuntimeConfig
 from realtime_voice_agent.nova.events import (
     NovaEventIds,
     NovaEventParser,
@@ -55,9 +56,14 @@ async def _create_credentials_resolver(
     config: NovaRuntimeConfig,
     http_client: HTTPClient,
 ) -> AWSCredentialsResolver:
-    """Use native ECS task-role credentials when the standard chain cannot register them."""
+    """Select native role providers missing from the pinned SDK's default chain."""
     if any(os.getenv(name) for name in _ECS_CREDENTIAL_ENV_VARS):
         return ContainerCredentialsResolver(http_client)
+    if os.getenv("NOVA_USE_EC2_ROLE", "").lower() == "true":
+        # The pinned Smithy IMDSv2 resolver does not honor the SDK disable flag itself.
+        if os.getenv("AWS_EC2_METADATA_DISABLED", "").lower() == "true":
+            raise ConfigurationError("NOVA_USE_EC2_ROLE requires EC2 instance metadata")
+        return IMDSCredentialsResolver(http_client)
     return await IdentityChain.create(
         AWSCredentialsIdentity,
         profile_name=config.profile,
@@ -84,6 +90,7 @@ class AwsNovaSonicTransport:
         self._audio_started = False
         self._audio_finished = False
         self._close_lock = asyncio.Lock()
+        self._send_lock = asyncio.Lock()
 
     @property
     def state(self) -> NovaSessionState:
@@ -130,10 +137,8 @@ class AwsNovaSonicTransport:
             raise
 
     async def send_text(self, text: str) -> None:
-        """Send one interactive USER text turn before opening caller audio."""
+        """Send an interactive cross-modal USER turn, including during audio input."""
         self._require_state(NovaSessionState.ACTIVE)
-        if self._audio_started:
-            raise NovaProtocolError("Nova interactive text must precede audio input")
         for event in build_interactive_text_events(
             prompt_name=self._ids.prompt_name,
             text=text,
@@ -225,18 +230,20 @@ class AwsNovaSonicTransport:
             raise cleanup_error
 
     async def _send(self, payload: bytes) -> None:
-        if self._stream is None:
-            raise NovaProtocolError("Nova stream is not open")
         event = InvokeModelWithBidirectionalStreamInputChunk(
             value=BidirectionalInputPayloadPart(bytes_=payload)
         )
-        await self._stream.input_stream.send(event)
+        async with self._send_lock:
+            if self._stream is None:
+                raise NovaProtocolError("Nova stream is not open")
+            await self._stream.input_stream.send(event)
 
     async def _close_input_stream(self) -> None:
-        if self._stream is None:
-            return
-        await self._stream.input_stream.close()
-        self._stream = None
+        async with self._send_lock:
+            if self._stream is None:
+                return
+            await self._stream.input_stream.close()
+            self._stream = None
 
     def _require_state(self, expected: NovaSessionState) -> None:
         if self._state is not expected:

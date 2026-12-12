@@ -1,0 +1,17 @@
+[Unit]
+Description=Real-time voice demo
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/opt/voice/host.env
+ExecStart=/usr/bin/docker run --rm --name voice-demo --network host --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=12m --memory 600m --pids-limit 140 --log-opt max-size=5m --log-opt max-file=2 --mount type=bind,src=/opt/voice,dst=/opt/voice,readonly -e AWS_REGION=us-east-1 -e AWS_DEFAULT_REGION=us-east-1 -e NOVA_USE_EC2_ROLE=true -e VOICE_DOMAIN ${VOICE_IMAGE} python /opt/voice/serve.py
+ExecStop=/usr/bin/docker stop -t 20 voice-demo
+Restart=always
+RestartSec=15
+TimeoutStopSec=40
+
+[Install]
+WantedBy=multi-user.target

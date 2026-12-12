@@ -1,0 +1,17 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Permit private CloudFront delivery only from the service-managed security group
+Parameters:
+  HostGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  ManagedGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+Resources:
+  PrivateIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref HostGroup
+      SourceSecurityGroupId: !Ref ManagedGroup
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      Description: CloudFront VPC origin to voice service

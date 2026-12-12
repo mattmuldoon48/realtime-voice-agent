@@ -56,10 +56,12 @@ class CloudWatchTelemetry:
         self,
         *,
         config: ObservabilityRuntimeConfig,
-        logs_client: CloudWatchLogsClient,
+        logs_client: CloudWatchLogsClient | None,
         metrics_client: CloudWatchMetricsClient,
         clock_ms: Callable[[], int] | None = None,
     ) -> None:
+        if config.logs_enabled and logs_client is None:
+            raise ValueError("Direct CloudWatch logging requires a Logs client")
         self._config = config
         self._logs_client = logs_client
         self._metrics_client = metrics_client
@@ -73,11 +75,14 @@ class CloudWatchTelemetry:
         """Create the configured stream if needed and start the worker once."""
         if self._worker is not None:
             return
-        await self._call_with_retry(self._create_log_stream, operation="CreateLogStream")
+        if self._config.logs_enabled:
+            await self._call_with_retry(self._create_log_stream, operation="CreateLogStream")
         self._worker = asyncio.create_task(self._run(), name="cloudwatch-telemetry-worker")
 
     def publish_log(self, event: dict[str, object]) -> bool:
         """Queue one sanitized JSON event without blocking its caller."""
+        if not self._config.logs_enabled:
+            return False
         message = json.dumps(event, default=str, separators=(",", ":"), sort_keys=True)
         return self._put_nowait(_QueuedLog(timestamp_ms=self._clock_ms(), message=message))
 
@@ -133,10 +138,11 @@ class CloudWatchTelemetry:
     async def _flush(self, batch: list[_QueuedLog | MetricDatum]) -> None:
         log_events = [item for item in batch if isinstance(item, _QueuedLog)]
         metrics = [item for item in batch if isinstance(item, MetricDatum)]
-        if log_events:
+        logs_client = self._logs_client
+        if log_events and logs_client is not None:
             log_events.sort(key=lambda event: event.timestamp_ms)
             await self._call_with_retry(
-                lambda: self._logs_client.put_log_events(
+                lambda: logs_client.put_log_events(
                     logGroupName=self._config.log_group,
                     logStreamName=self._config.log_stream,
                     logEvents=[
@@ -172,6 +178,8 @@ class CloudWatchTelemetry:
         return True
 
     def _create_log_stream(self) -> Mapping[str, object]:
+        if self._logs_client is None:
+            raise RuntimeError("Direct CloudWatch logging is disabled")
         try:
             return self._logs_client.create_log_stream(
                 logGroupName=self._config.log_group,
@@ -211,7 +219,11 @@ class CloudWatchTelemetry:
 def create_cloudwatch_telemetry(config: ObservabilityRuntimeConfig) -> CloudWatchTelemetry:
     """Construct CloudWatch clients through the standard AWS credential chain."""
     session = boto3.Session(profile_name=config.profile, region_name=config.region)
-    logs_client = cast(CloudWatchLogsClient, cast(Any, session.client("logs")))
+    logs_client = (
+        cast(CloudWatchLogsClient, cast(Any, session.client("logs")))
+        if config.logs_enabled
+        else None
+    )
     metrics_client = cast(CloudWatchMetricsClient, cast(Any, session.client("cloudwatch")))
     return CloudWatchTelemetry(
         config=config,

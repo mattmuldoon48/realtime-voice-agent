@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from typing import cast
 
@@ -44,6 +44,11 @@ from realtime_voice_agent.observability.logging import (
     get_logger,
 )
 from realtime_voice_agent.observability.models import NullTelemetryPublisher
+from realtime_voice_agent.persistence.demo_budget import (
+    DemoBudgetError,
+    DemoBudgetStore,
+    DynamoDemoBudgetStore,
+)
 from realtime_voice_agent.persistence.dynamodb import DynamoPersistenceStore
 from realtime_voice_agent.persistence.errors import PersistenceError
 from realtime_voice_agent.persistence.ports import PersistenceStore
@@ -71,6 +76,9 @@ from realtime_voice_agent.telephony.webhook import (
     validate_twilio_websocket_signature,
 )
 
+# Leave room for network transit under Twilio's 15-second voice webhook ceiling.
+_WEBHOOK_TIMEOUT_SECONDS = 10.0
+
 type NovaTransportFactory = Callable[[NovaRuntimeConfig], NovaSonicTransport]
 type TelemetryFactory = Callable[[ObservabilityRuntimeConfig], TelemetryService]
 type ReadinessFactory = Callable[
@@ -88,6 +96,7 @@ def create_app(
     readiness_checker: ReadinessChecker | None = None,
     readiness_factory: ReadinessFactory | None = None,
     demo_admission_controller: DemoAdmissionController | None = None,
+    demo_budget_store: DemoBudgetStore | None = None,
 ) -> FastAPI:
     """Create the local FastAPI app with validated configuration in lifespan."""
 
@@ -102,7 +111,18 @@ def create_app(
             observability_config = loaded_settings.to_observability_runtime_config()
             demo_config = loaded_settings.to_demo_runtime_config()
             runtime_store = persistence_store or DynamoPersistenceStore(persistence_config)
-        except (ConfigurationError, PersistenceError, ValidationError) as error:
+            admission = demo_admission_controller
+            if demo_config.enabled and admission is None:
+                budget_store = demo_budget_store
+                if budget_store is None:
+                    budget_store = await asyncio.to_thread(
+                        DynamoDemoBudgetStore,
+                        persistence_config,
+                        demo_config,
+                        environment=config.app_env,
+                    )
+                admission = DemoAdmissionController(demo_config, budget_store=budget_store)
+        except (ConfigurationError, DemoBudgetError, PersistenceError, ValidationError) as error:
             configure_local_logging(level="INFO")
             get_logger().error(
                 "startup_configuration_error",
@@ -128,7 +148,9 @@ def create_app(
             level=config.log_level,
             service=config.service_name,
             cloud_log_sink=(
-                runtime_telemetry.publish_log if observability_config.enabled else None
+                runtime_telemetry.publish_log
+                if observability_config.enabled and observability_config.logs_enabled
+                else None
             ),
         )
         app.state.config = config
@@ -142,7 +164,7 @@ def create_app(
         app.state.observability_config = observability_config
         app.state.telemetry = runtime_telemetry
         app.state.demo_config = demo_config
-        app.state.demo_admission = demo_admission_controller or DemoAdmissionController(demo_config)
+        app.state.demo_admission = admission
         app.state.logger = get_logger(service=config.service_name).bind(environment=config.app_env)
         try:
             yield
@@ -177,6 +199,7 @@ def create_app(
 
     @app.post("/voice")
     async def voice(request: Request) -> Response:
+        deadline = asyncio.get_running_loop().time() + _WEBHOOK_TIMEOUT_SECONDS
         config = _app_config(app)
         logger = _app_logger(app)
         form_values = _single_value_form(await request.form())
@@ -201,34 +224,43 @@ def create_app(
         if not call_sid:
             return _demo_rejection_response()
         secret = _demo_identifier_secret(config)
-        rejection = await _app_demo_admission(app).admit_entry(
-            caller_key=keyed_demo_identifier(
-                value=form_values.get("From"),
-                secret=secret,
-                domain="caller",
-            ),
-            call_key=keyed_demo_identifier(value=call_sid, secret=secret, domain="call"),
-        )
-        if rejection is not None:
-            logger.info("demo_call_entry_rejected", reason=rejection.value)
-            return _demo_rejection_response(
-                rate_limited=rejection is DemoRejectionReason.RATE_LIMIT
-            )
+        call_key = keyed_demo_identifier(value=call_sid, secret=secret, domain="call")
+        admission = _app_demo_admission(app)
         try:
-            persona_options = await _load_demo_persona_options(app)
-        except PersistenceError as error:
-            logger.error("demo_persona_menu_unavailable", error_code=str(error))
+            async with asyncio.timeout_at(deadline):
+                rejection = await admission.admit_entry(
+                    caller_key=keyed_demo_identifier(
+                        value=form_values.get("From"),
+                        secret=secret,
+                        domain="caller",
+                    ),
+                    call_key=call_key,
+                )
+                if rejection is not None:
+                    logger.info("demo_call_entry_rejected", reason=rejection.value)
+                    return _demo_rejection_response(
+                        rate_limited=rejection is DemoRejectionReason.RATE_LIMIT
+                    )
+                async with asyncio.timeout(admission.menu_remaining(call_key)):
+                    persona_options = await _load_demo_persona_options(app)
+            if admission.menu_remaining(call_key) <= 0:
+                raise TimeoutError
+        except (PersistenceError, TimeoutError) as error:
+            admission.reject_entry(call_key)
+            logger.error("demo_persona_menu_unavailable", error_type=type(error).__name__)
             return _demo_rejection_response()
         twiml = build_demo_menu_twiml(
             selection_url=f"{config.public_base_url}/select-persona",
             persona_options=persona_options,
             max_duration_seconds=demo_config.max_call_duration_seconds,
+            remaining_menu_seconds=admission.menu_remaining(call_key),
         )
         logger.info("demo_voice_menu_presented")
         return Response(content=twiml, media_type="application/xml")
 
     @app.post("/select-persona")
     async def select_persona(request: Request) -> Response:
+        deadline = asyncio.get_running_loop().time() + _WEBHOOK_TIMEOUT_SECONDS
         config = _app_config(app)
         demo_config = _app_demo_config(app)
         if not demo_config.enabled:
@@ -248,6 +280,13 @@ def create_app(
                     reason=type(error).__name__,
                 )
                 raise HTTPException(status_code=403, detail="Invalid Twilio signature") from error
+        call_sid = form_values.get("CallSid")
+        if not call_sid:
+            return _demo_rejection_response()
+        call_key = keyed_demo_identifier(
+            value=call_sid, secret=_demo_identifier_secret(config), domain="call"
+        )
+        admission = _app_demo_admission(app)
         choice = next(
             (
                 configured
@@ -256,44 +295,46 @@ def create_app(
             ),
             None,
         )
-        if choice is None:
-            try:
-                persona_options = await _load_demo_persona_options(app)
-            except PersistenceError:
-                return _demo_rejection_response()
-            twiml = build_demo_menu_twiml(
-                selection_url=f"{config.public_base_url}/select-persona",
-                persona_options=persona_options,
-                max_duration_seconds=demo_config.max_call_duration_seconds,
-                invalid_selection=True,
-            )
-            return Response(content=twiml, media_type="application/xml")
-        call_sid = form_values.get("CallSid")
-        if not call_sid:
+        if not admission.selection_allowed(call_key, valid=choice is not None):
             return _demo_rejection_response()
         try:
-            persona = await asyncio.to_thread(
-                _app_persistence_store(app).get_persona,
-                choice.persona_id,
+            remaining = min(
+                deadline - asyncio.get_running_loop().time(),
+                admission.selection_remaining(call_key),
             )
-        except PersistenceError as error:
+            async with asyncio.timeout(remaining):
+                if choice is None:
+                    persona_options = await _load_demo_persona_options(app)
+                    if admission.menu_remaining(call_key) <= 0:
+                        raise TimeoutError
+                    return Response(
+                        content=build_demo_menu_twiml(
+                            selection_url=f"{config.public_base_url}/select-persona",
+                            persona_options=persona_options,
+                            max_duration_seconds=demo_config.max_call_duration_seconds,
+                            remaining_menu_seconds=admission.menu_remaining(call_key),
+                            invalid_selection=True,
+                        ),
+                        media_type="application/xml",
+                    )
+                persona = await asyncio.to_thread(
+                    _app_persistence_store(app).get_persona,
+                    choice.persona_id,
+                )
+                if persona is None:
+                    raise PersistenceError("DEMO_PERSONA_UNAVAILABLE")
+                reservation = await admission.reserve(
+                    call_key=call_key,
+                    persona_id=persona.persona_id,
+                    persona_version=persona.version,
+                )
+        except (PersistenceError, TimeoutError) as error:
+            admission.reject_entry(call_key)
             _app_logger(app).error(
                 "demo_selected_persona_unavailable",
-                error_code=str(error),
+                error_type=type(error).__name__,
             )
             return _demo_rejection_response()
-        if persona is None:
-            _app_logger(app).error(
-                "demo_selected_persona_unavailable",
-                persona_id=choice.persona_id,
-            )
-            return _demo_rejection_response()
-        secret = _demo_identifier_secret(config)
-        reservation = await _app_demo_admission(app).reserve(
-            call_key=keyed_demo_identifier(value=call_sid, secret=secret, domain="call"),
-            persona_id=persona.persona_id,
-            persona_version=persona.version,
-        )
         if isinstance(reservation, DemoRejectionReason):
             _app_logger(app).info(
                 "demo_persona_selection_rejected",
@@ -329,7 +370,7 @@ def create_app(
                     environment=config.app_env,
                     error_code="TWILIO_WEBSOCKET_SIGNATURE_INVALID",
                 )
-                await websocket.close(code=1008)
+                await _close_media_socket(websocket, code=1008)
                 return
         await websocket.accept()
         demo_config = _app_demo_config(app)
@@ -351,29 +392,52 @@ def create_app(
                     "demo_media_startup_rejected",
                     error_code=getattr(error, "code", "DEMO_MEDIA_STARTUP_INVALID"),
                 )
-                await websocket.close(code=1008)
+                await _close_media_socket(websocket, code=1008)
                 return
             startup_events = (connected, started)
 
+        try:
+            close_code = await run_media_session(
+                websocket, config, demo_config, admission, lease, startup_events
+            )
+        finally:
+            # A claimed slot must be released even if setup or teardown is cancelled.
+            if lease is not None:
+                await admission.release(lease)
+        if close_code is not None:
+            await _close_media_socket(websocket, code=close_code)
+
+    async def run_media_session(
+        websocket: WebSocket,
+        config: TwilioRuntimeConfig,
+        demo_config: DemoRuntimeConfig,
+        admission: DemoAdmissionController,
+        lease: DemoCallLease | None,
+        startup_events: tuple[ConnectedEvent | StartEvent, ...],
+    ) -> int | None:
+        """Run one claimed session and return its WebSocket close code, if needed."""
         persistence_config = _app_persistence_config(app)
         store = _app_persistence_store(app)
         try:
             if lease is None:
                 persona = await asyncio.to_thread(store.get_active_persona)
             else:
-                selected_persona = await asyncio.to_thread(store.get_persona, lease.persona_id)
+                remaining = admission.remaining_duration(lease)
+                if remaining <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(remaining):
+                    selected_persona = await asyncio.to_thread(store.get_persona, lease.persona_id)
+                if admission.remaining_duration(lease) <= 0:
+                    raise TimeoutError
                 if selected_persona is None or selected_persona.version != lease.persona_version:
                     raise PersistenceError("DEMO_PERSONA_VERSION_UNAVAILABLE")
                 persona = selected_persona
-        except PersistenceError as error:
+        except (PersistenceError, TimeoutError) as error:
             _app_logger(app).error(
                 "call_persona_load_failed",
                 error_code=str(error),
             )
-            if lease is not None:
-                await admission.release(lease)
-            await websocket.close(code=1011)
-            return
+            return 1011
 
         nova_config = replace(_app_nova_config(app), voice_id=persona.voice_id)
         session = CallSession(
@@ -393,6 +457,8 @@ def create_app(
             transcript_retention_days=persistence_config.transcript_retention_days,
             persist_transcripts=(demo_config.persist_transcripts if demo_config.enabled else True),
             initial_text_prompt="Hello" if demo_config.enabled else None,
+            idle_timeout_seconds=demo_config.idle_timeout_seconds if demo_config.enabled else None,
+            idle_warning_seconds=demo_config.idle_warning_seconds,
             cleanup_timeout_seconds=persistence_config.cleanup_timeout_seconds,
             persistence_max_attempts=persistence_config.max_attempts,
             persistence_retry_base_delay_seconds=persistence_config.retry_base_delay_seconds,
@@ -400,7 +466,18 @@ def create_app(
             environment=config.app_env,
         )
         tasks: tuple[asyncio.Task[None], ...] = ()
+        close_code: int | None = 1000
         try:
+            duration_guard: asyncio.Task[None] | None = None
+            if lease is not None:
+                remaining = admission.remaining_duration(lease)
+                if remaining <= 0:
+                    return 1000
+                duration_guard = asyncio.create_task(
+                    _enforce_demo_duration(session=session, duration_seconds=remaining),
+                    name="demo-call-duration-guard",
+                )
+                tasks = (duration_guard,)
             for event in startup_events:
                 session.handle_event(event)
             receiver = asyncio.create_task(
@@ -416,35 +493,19 @@ def create_app(
                 name="call-session-failure-watcher",
             )
             tasks = (receiver, sender, failure_watcher)
-            if demo_config.enabled:
-                tasks += (
-                    asyncio.create_task(
-                        _enforce_demo_duration(
-                            session=session,
-                            duration_seconds=demo_config.max_call_duration_seconds,
-                        ),
-                        name="demo-call-duration-guard",
-                    ),
-                )
+            if duration_guard is not None:
+                tasks += (duration_guard,)
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-            if session.closed:
-                await _cancel_tasks(
-                    tasks,
-                    timeout_seconds=persistence_config.cleanup_timeout_seconds,
-                    logger=_app_logger(app),
-                )
-                tasks = ()
-                await _close_call_session(session)
-                await websocket.close(code=1000)
         except WebSocketDisconnect:
+            close_code = None
             _app_logger(app).info("twilio_websocket_disconnected")
             session.disconnect()
         except CallSessionError as error:
             _app_logger(app).error("call_session_failed", error_code=error.code)
             session.fail(error.code)
-            await websocket.close(code=1011)
+            close_code = 1011
         except (json.JSONDecodeError, TwilioProtocolError) as error:
             error_code = getattr(error, "code", "TWILIO_INVALID_JSON")
             session.fail(error_code, CallTerminationReason.PROTOCOL_ERROR)
@@ -452,14 +513,14 @@ def create_app(
                 "twilio_protocol_rejected",
                 error_code=error_code,
             )
-            await websocket.close(code=1003)
+            close_code = 1003
         except Exception as error:
             session.fail("CALL_BRIDGE_FAILED", CallTerminationReason.INTERNAL_ERROR)
             _app_logger(app).error(
                 "call_bridge_failed",
                 error_type=type(error).__name__,
             )
-            await websocket.close(code=1011)
+            close_code = 1011
         finally:
             if tasks:
                 await _cancel_tasks(
@@ -468,10 +529,15 @@ def create_app(
                     logger=_app_logger(app),
                 )
             await _close_call_session(session)
-            if lease is not None:
-                await admission.release(lease)
+        return close_code
 
     return app
+
+
+async def _close_media_socket(websocket: WebSocket, *, code: int) -> None:
+    """Twilio may drop the stream after stop while session cleanup is running."""
+    with suppress(WebSocketDisconnect):
+        await websocket.close(code=code)
 
 
 async def _cancel_tasks(
@@ -546,7 +612,12 @@ async def _receive_demo_startup(
             "TWILIO_DEMO_RESERVATION_MISSING",
             "Demo reservation is missing",
         )
-    lease = await admission.claim(reservation_token)
+    lease = await admission.claim(
+        reservation_token,
+        call_key=keyed_demo_identifier(
+            value=started.call_sid, secret=_demo_identifier_secret(config), domain="call"
+        ),
+    )
     if lease is None:
         raise TwilioProtocolError(
             "TWILIO_DEMO_RESERVATION_INVALID",
@@ -562,7 +633,6 @@ async def _enforce_demo_duration(
 ) -> None:
     await asyncio.sleep(duration_seconds)
     session.disconnect(CallTerminationReason.DEMO_TIME_LIMIT)
-    await session.close()
 
 
 async def _load_demo_persona_options(app: FastAPI) -> tuple[tuple[str, str], ...]:

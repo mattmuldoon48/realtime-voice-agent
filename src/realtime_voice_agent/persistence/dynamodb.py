@@ -343,6 +343,13 @@ class DynamoPersistenceStore:
             ":outbound_bytes": terminal.outbound_mulaw_bytes,
             ":caller_turns": terminal.caller_turns,
             ":agent_turns": terminal.agent_turns,
+            ":input_speech": terminal.nova_input_speech_tokens,
+            ":input_text": terminal.nova_input_text_tokens,
+            ":output_speech": terminal.nova_output_speech_tokens,
+            ":output_text": terminal.nova_output_text_tokens,
+            ":usage_status": terminal.nova_usage_status,
+            ":usage_observed": terminal.nova_usage_observed_streams,
+            ":usage_expected": terminal.nova_usage_expected_streams,
             ":starting": "STARTING",
             ":active": "ACTIVE",
         }
@@ -360,6 +367,13 @@ class DynamoPersistenceStore:
             "outbound_mulaw_bytes = :outbound_bytes",
             "caller_turns = :caller_turns",
             "agent_turns = :agent_turns",
+            "nova_input_speech_tokens = :input_speech",
+            "nova_input_text_tokens = :input_text",
+            "nova_output_speech_tokens = :output_speech",
+            "nova_output_text_tokens = :output_text",
+            "nova_usage_status = :usage_status",
+            "nova_usage_observed_streams = :usage_observed",
+            "nova_usage_expected_streams = :usage_expected",
         ]
         if terminal.failure_code is not None:
             assignments.append("failure_code = :failure")
@@ -575,6 +589,9 @@ class DynamoPersistenceStore:
             )
         except ClientError as error:
             raise _persistence_error(operation, error) from error
+        except BotoCoreError as error:
+            # Surface only the operation name. SDK failures can include private endpoint details.
+            raise PersistenceError(operation, code=type(error).__name__) from error
         raw_item = response.get("Item")
         if not isinstance(raw_item, dict):
             return None

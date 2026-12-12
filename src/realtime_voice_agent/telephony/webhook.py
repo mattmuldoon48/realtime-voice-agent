@@ -38,6 +38,7 @@ def build_demo_menu_twiml(
     selection_url: str,
     persona_options: Sequence[tuple[str, str]],
     max_duration_seconds: float,
+    remaining_menu_seconds: float,
     invalid_selection: bool = False,
 ) -> str:
     """Build the bounded inbound-only DTMF menu for configured personas."""
@@ -51,7 +52,8 @@ def build_demo_menu_twiml(
     gather = Gather(
         input="dtmf",
         num_digits=1,
-        timeout=6,
+        timeout=max(1, min(6, int(remaining_menu_seconds))),
+        action_on_empty_result=True,
         action=selection_url,
         method="POST",
     )

@@ -6,19 +6,27 @@ import asyncio
 import base64
 import re
 import threading
+import time
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
+from unittest.mock import create_autospec
 
 import pytest
 import structlog
 from fastapi.testclient import TestClient
 from httpx import Response
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 from twilio.request_validator import RequestValidator  # type: ignore[import-untyped]
 
 from realtime_voice_agent.audio.codecs import encode_twilio_mulaw_payload
-from realtime_voice_agent.config import AppSettings
-from realtime_voice_agent.main import _cancel_tasks, create_app
+from realtime_voice_agent.config import AppSettings, DemoRuntimeConfig, PersistenceRuntimeConfig
+from realtime_voice_agent.demo import DemoAdmissionController
+from realtime_voice_agent.main import (
+    _cancel_tasks,
+    _close_media_socket,
+    _enforce_demo_duration,
+    create_app,
+)
 from realtime_voice_agent.nova.events import (
     CompletionEnded,
     InterruptionStarted,
@@ -26,7 +34,13 @@ from realtime_voice_agent.nova.events import (
     NovaSessionState,
     OutputAudio,
 )
-from realtime_voice_agent.observability.models import MetricDatum
+from realtime_voice_agent.observability.cloudwatch import CloudWatchTelemetry
+from realtime_voice_agent.observability.models import MetricDatum, MetricDimension, MetricName
+from realtime_voice_agent.persistence.demo_budget import (
+    BudgetAvailability,
+    DemoBudgetError,
+    InMemoryDemoBudgetStore,
+)
 from realtime_voice_agent.persistence.models import (
     Persona,
     SessionStart,
@@ -35,11 +49,27 @@ from realtime_voice_agent.persistence.models import (
     TranscriptView,
 )
 from realtime_voice_agent.readiness import ReadinessErrorCode, ReadinessResult
+from realtime_voice_agent.telephony.session import CallSession
 from realtime_voice_agent.transcript import FinalTranscript, TranscriptSpeaker
 
 _TEST_AUTH_TOKEN = "-".join(("test", "placeholder"))
 _TEST_ACCOUNT_SID = "test-account-sid"
 _PUBLIC_MEDIA_URL = "wss://example.ngrok.app/media"
+
+
+@pytest.fixture(autouse=True)
+def isolated_demo_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicitly substitute the durable boundary; endpoint tests never contact AWS."""
+
+    def new_budget(
+        _persistence: PersistenceRuntimeConfig,
+        demo: DemoRuntimeConfig,
+        *,
+        environment: str,
+    ) -> InMemoryDemoBudgetStore:
+        return InMemoryDemoBudgetStore(demo)
+
+    monkeypatch.setattr("realtime_voice_agent.main.DynamoDemoBudgetStore", new_budget)
 
 
 class FakeReadiness:
@@ -188,7 +218,6 @@ def test_demo_voice_menu_speaks_disclaimer_and_configured_persona_names() -> Non
     assert "sensitive personal, medical, financial, authentication, or account information" in (
         response.text
     )
-    assert "limited to 5 minutes" in response.text
     assert "Care Coordinator" in response.text
     assert "Financial Services Assistant" in response.text
     assert "Travel Concierge" in response.text
@@ -277,6 +306,7 @@ def test_demo_selection_loads_versioned_persona_in_shared_runtime_without_transc
             websocket.send_json(
                 _start_message(
                     custom_parameters={"demoReservation": reservation_token},
+                    call_sid=call_form["CallSid"],
                 )
             )
             websocket.send_json(
@@ -374,6 +404,33 @@ def test_demo_rate_limit_is_spoken_without_retaining_caller_number(
     assert caller not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("caller", ["+15555550104", ""])
+def test_signed_demo_caller_limit_survives_restart_and_keeps_other_callers_open(
+    caller: str,
+) -> None:
+    settings = _settings(demo_mode_enabled=True)
+    ledger = InMemoryDemoBudgetStore(settings.to_demo_runtime_config())
+    origin = {"From": caller} if caller else {}
+    with TestClient(
+        create_app(settings, persistence_store=_demo_store(), demo_budget_store=ledger)
+    ) as client:
+        for digit in "1123":  # Include a webhook retry for the first call.
+            form = {"CallSid": "CA" + digit * 32, **origin}
+            assert "<Gather" in _signed_post(client, "/voice", form).text
+
+    store = _demo_store()
+    with TestClient(
+        create_app(settings, persistence_store=store, demo_budget_store=ledger)
+    ) as restarted:
+        fourth = {"CallSid": "CA" + "4" * 32, **origin}
+        rejected = _signed_post(restarted, "/voice", fourth)
+        assert "per-caller usage limit" in rejected.text
+        assert "<Hangup" in rejected.text
+        assert store.persona_reads == 0
+        other = {"CallSid": "CA" + "5" * 32, "From": "+15555550105"}
+        assert "<Gather" in _signed_post(restarted, "/voice", other).text
+
+
 def test_demo_media_requires_reservation_before_persona_or_nova_access() -> None:
     store = _demo_store()
     transport_calls = 0
@@ -412,7 +469,7 @@ def test_demo_duration_guard_closes_call_with_bounded_nonfailure_reason() -> Non
         create_app(
             _settings(
                 demo_mode_enabled=True,
-                demo_max_call_duration_seconds=0.01,
+                demo_max_call_duration_seconds=0.2,
             ),
             persistence_store=store,
             nova_transport_factory=lambda _config: FakeNovaTransport(),
@@ -421,7 +478,11 @@ def test_demo_duration_guard_closes_call_with_bounded_nonfailure_reason() -> Non
         token = _reserve_demo_call(client, call_form=call_form, digit="4")
         with client.websocket_connect("/media", headers=_valid_media_headers()) as websocket:
             websocket.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
-            websocket.send_json(_start_message(custom_parameters={"demoReservation": token}))
+            websocket.send_json(
+                _start_message(
+                    custom_parameters={"demoReservation": token}, call_sid=call_form["CallSid"]
+                )
+            )
             assert websocket.receive_json()["event"] == "media"
             assert websocket.receive_json()["event"] == "mark"
             with pytest.raises(WebSocketDisconnect) as closed:
@@ -789,6 +850,7 @@ class FakePersistenceStore:
     def __init__(self) -> None:
         now = datetime(2026, 8, 4, tzinfo=UTC)
         self.active_persona_reads = 0
+        self.persona_reads = 0
         self.persona = Persona(
             persona_id="test-persona",
             name="Test persona",
@@ -809,6 +871,7 @@ class FakePersistenceStore:
         return tuple(self.personas.values())
 
     def get_persona(self, persona_id: str) -> Persona | None:
+        self.persona_reads += 1
         return self.personas.get(persona_id)
 
     def get_active_persona(self) -> Persona:
@@ -871,10 +934,11 @@ def _start_message(
     *,
     stream_digit: str = "0",
     custom_parameters: dict[str, str] | None = None,
+    call_sid: str | None = None,
 ) -> dict[str, object]:
     start: dict[str, object] = {
         "streamSid": f"MZ{stream_digit * 32}",
-        "callSid": f"CA{stream_digit * 32}",
+        "callSid": call_sid or f"CA{stream_digit * 32}",
         "accountSid": _TEST_ACCOUNT_SID,
         "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1},
     }
@@ -959,3 +1023,408 @@ def _valid_media_headers() -> dict[str, str]:
         {},
     )
     return {"x-twilio-signature": signature}
+
+
+@pytest.mark.parametrize("digits", [None, "", "9", "12", "malformed"])
+def test_invalid_menu_input_is_bounded_and_voice_retry_does_not_reset_it(
+    digits: str | None,
+) -> None:
+    form = {"CallSid": "CA" + "8" * 32, "From": "+15555550108"}
+    selection = dict(form)
+    if digits is not None:
+        selection["Digits"] = digits
+    store = _demo_store()
+    with TestClient(
+        create_app(_settings(demo_mode_enabled=True), persistence_store=store)
+    ) as client:
+        assert "<Gather" in _signed_post(client, "/voice", form).text
+        for _ in range(2):
+            assert "<Gather" in _signed_post(client, "/select-persona", selection).text
+        assert "<Gather" in _signed_post(client, "/voice", form).text
+        final = _signed_post(client, "/select-persona", selection)
+        assert "<Gather" not in final.text
+        assert "<Hangup" in final.text
+        reads = store.persona_reads
+        assert "<Gather" not in _signed_post(client, "/voice", form).text
+        assert (
+            "<Connect" not in _signed_post(client, "/select-persona", {**form, "Digits": "1"}).text
+        )
+        assert store.persona_reads == reads
+
+
+@pytest.mark.parametrize("digits", ["1", "invalid", ""])
+def test_unadmitted_menu_callback_never_reads_personas(digits: str) -> None:
+    store = _demo_store()
+    with TestClient(
+        create_app(_settings(demo_mode_enabled=True), persistence_store=store)
+    ) as client:
+        rejected = _signed_post(
+            client, "/select-persona", {"CallSid": "CA" + "9" * 32, "Digits": digits}
+        )
+    assert "<Hangup" in rejected.text
+    assert "<Gather" not in rejected.text
+    assert store.persona_reads == 0
+
+
+def test_expired_menu_cannot_restart_or_open_media() -> None:
+    now = [1000.0]
+    settings = _settings(demo_mode_enabled=True)
+    demo = settings.to_demo_runtime_config()
+    controller = DemoAdmissionController(
+        demo,
+        clock=lambda: now[0],
+        budget_store=InMemoryDemoBudgetStore(demo, clock=lambda: now[0]),
+    )
+    store = _demo_store()
+    form = {"CallSid": "CA" + "8" * 32}
+    with TestClient(
+        create_app(settings, persistence_store=store, demo_admission_controller=controller)
+    ) as client:
+        assert "<Gather" in _signed_post(client, "/voice", form).text
+        now[0] += 45
+        reads = store.persona_reads
+        assert "<Hangup" in _signed_post(client, "/select-persona", {**form, "Digits": "1"}).text
+        assert "<Gather" not in _signed_post(client, "/voice", form).text
+        assert store.persona_reads == reads
+
+
+def test_media_receives_remaining_original_budget_not_fresh_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    settings = _settings(demo_mode_enabled=True, demo_max_call_duration_seconds=60)
+    demo = settings.to_demo_runtime_config()
+    controller = DemoAdmissionController(
+        demo,
+        clock=lambda: now[0],
+        budget_store=InMemoryDemoBudgetStore(demo, clock=lambda: now[0]),
+    )
+    observed: list[float] = []
+
+    async def capture_duration(*, session: CallSession, duration_seconds: float) -> None:
+        observed.append(duration_seconds)
+        await _enforce_demo_duration(session=session, duration_seconds=0.01)
+
+    monkeypatch.setattr("realtime_voice_agent.main._enforce_demo_duration", capture_duration)
+    form = {"CallSid": "CA" + "8" * 32}
+    with TestClient(
+        create_app(
+            settings,
+            persistence_store=_demo_store(),
+            demo_admission_controller=controller,
+            nova_transport_factory=lambda _config: FakeNovaTransport(),
+        )
+    ) as client:
+        assert "<Gather" in _signed_post(client, "/voice", form).text
+        now[0] += 20
+        token = _reserve_demo_call(client, call_form=form, digit="1")
+        now[0] += 20
+        with client.websocket_connect("/media", headers=_valid_media_headers()) as websocket:
+            websocket.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+            websocket.send_json(
+                _start_message(
+                    custom_parameters={"demoReservation": token}, call_sid=form["CallSid"]
+                )
+            )
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    websocket.receive_json()
+    assert observed == [20]
+
+
+def test_duration_expires_during_blocked_media_persona_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _demo_store()
+    release = threading.Event()
+    entered = threading.Event()
+    original_get = store.get_persona
+    transport_calls: list[object] = []
+
+    def blocked_get(persona_id: str) -> Persona | None:
+        entered.set()
+        release.wait(timeout=2)
+        return original_get(persona_id)
+
+    def new_transport(config: object) -> FakeNovaTransport:
+        transport_calls.append(config)
+        return FakeNovaTransport()
+
+    form = {"CallSid": "CA" + "8" * 32}
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True, demo_max_call_duration_seconds=0.2),
+            persistence_store=store,
+            nova_transport_factory=new_transport,
+        )
+    ) as client:
+        token = _reserve_demo_call(client, call_form=form, digit="1")
+        monkeypatch.setattr(store, "get_persona", blocked_get)
+        started = time.monotonic()
+        try:
+            with client.websocket_connect("/media", headers=_valid_media_headers()) as websocket:
+                websocket.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+                websocket.send_json(
+                    _start_message(
+                        custom_parameters={"demoReservation": token}, call_sid=form["CallSid"]
+                    )
+                )
+                with pytest.raises(WebSocketDisconnect):
+                    websocket.receive_json()
+            assert time.monotonic() - started < 1
+            assert entered.is_set()
+            assert transport_calls == []
+            assert store.sessions == []
+        finally:
+            release.set()
+
+
+def test_duration_expires_during_blocked_nova_startup() -> None:
+    class BlockedNova(FakeNovaTransport):
+        async def start(self, *, system_prompt: str, history: tuple[object, ...] = ()) -> None:
+            await asyncio.Event().wait()
+
+    form = {"CallSid": "CA" + "8" * 32}
+    store = _demo_store()
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True, demo_max_call_duration_seconds=0.2),
+            persistence_store=store,
+            nova_transport_factory=lambda _config: BlockedNova(),
+        )
+    ) as client:
+        token = _reserve_demo_call(client, call_form=form, digit="1")
+        with client.websocket_connect("/media", headers=_valid_media_headers()) as websocket:
+            websocket.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+            websocket.send_json(
+                _start_message(
+                    custom_parameters={"demoReservation": token}, call_sid=form["CallSid"]
+                )
+            )
+            with pytest.raises(WebSocketDisconnect) as closed:
+                websocket.receive_json()
+            assert closed.value.code == 1000
+    assert store.terminal_written.wait(timeout=1)
+    assert store.terminals[-1].termination_reason == "DEMO_TIME_LIMIT"
+
+
+def test_failed_menu_setup_is_timed_out_and_cannot_be_reopened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _demo_store()
+    release = threading.Event()
+    original_get = store.get_persona
+
+    def blocked_get(persona_id: str) -> Persona | None:
+        release.wait(timeout=2)
+        return original_get(persona_id)
+
+    monkeypatch.setattr(store, "get_persona", blocked_get)
+    form = {"CallSid": "CA" + "8" * 32}
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True, demo_menu_timeout_seconds=0.05),
+            persistence_store=store,
+        )
+    ) as client:
+        try:
+            started = time.monotonic()
+            assert "<Hangup" in _signed_post(client, "/voice", form).text
+            assert time.monotonic() - started < 1
+        finally:
+            release.set()
+        assert "<Gather" not in _signed_post(client, "/voice", form).text
+        assert (
+            "<Connect" not in _signed_post(client, "/select-persona", {**form, "Digits": "1"}).text
+        )
+
+
+def test_budget_failure_returns_hangup_before_persona_or_nova_access() -> None:
+    class FailedBudget:
+        def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
+            raise DemoBudgetError("unavailable")
+
+        def admit(self, call_key: str, *, caller_key: str) -> bool:
+            pytest.fail("Budget failure must not authorize admission")
+
+    store = _demo_store()
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True),
+            persistence_store=store,
+            demo_budget_store=FailedBudget(),
+        )
+    ) as client:
+        rejected = _signed_post(client, "/voice", {"CallSid": "CA" + "8" * 32})
+    assert "<Hangup" in rejected.text
+    assert store.persona_reads == 0
+    assert store.sessions == []
+
+
+def test_disabling_direct_cloudwatch_logs_keeps_telemetry_enabled() -> None:
+    telemetry = FakeTelemetry()
+    with TestClient(
+        create_app(
+            _settings(cloudwatch_enabled=True, cloudwatch_logs_enabled=False),
+            telemetry_factory=lambda _config: telemetry,
+        )
+    ) as client:
+        assert telemetry.started
+        assert _signed_post(client, "/voice", {"CallSid": "CA" + "8" * 32}).status_code == 200
+        assert telemetry.logs == []
+    assert telemetry.closed
+
+
+@pytest.mark.asyncio
+async def test_metrics_only_telemetry_never_calls_cloudwatch_logs() -> None:
+    metric_requests: list[dict[str, object]] = []
+
+    class ForbiddenLogs:
+        def create_log_stream(self, **kwargs: object) -> dict[str, object]:
+            pytest.fail("Direct CloudWatch logs must remain disabled")
+
+        def put_log_events(self, **kwargs: object) -> dict[str, object]:
+            pytest.fail("Direct CloudWatch logs must remain disabled")
+
+    class Metrics:
+        def put_metric_data(self, **kwargs: object) -> dict[str, object]:
+            metric_requests.append(kwargs)
+            return {}
+
+    telemetry = CloudWatchTelemetry(
+        config=_settings(
+            cloudwatch_enabled=True, cloudwatch_logs_enabled=False
+        ).to_observability_runtime_config(),
+        logs_client=ForbiddenLogs(),
+        metrics_client=Metrics(),
+    )
+    await telemetry.start()
+    assert not telemetry.publish_log({"event": "should_not_be_queued"})
+    assert telemetry.publish_metric(
+        MetricDatum(
+            name=MetricName.CALLS_STARTED,
+            value=1,
+            unit="Count",
+            dimensions=(
+                MetricDimension("Environment", "test"),
+                MetricDimension("Component", "Call"),
+            ),
+        )
+    )
+    await telemetry.close()
+    assert len(metric_requests) == 1
+
+
+def test_demo_runtime_does_not_fall_back_to_memory_when_durable_setup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable_budget(
+        _persistence: PersistenceRuntimeConfig,
+        _demo: DemoRuntimeConfig,
+        *,
+        environment: str,
+    ) -> InMemoryDemoBudgetStore:
+        raise DemoBudgetError("DEMO_BUDGET_CLIENT_FAILED")
+
+    monkeypatch.setattr("realtime_voice_agent.main.DynamoDemoBudgetStore", unavailable_budget)
+    with pytest.raises(DemoBudgetError, match="CLIENT_FAILED"):
+        with TestClient(
+            create_app(_settings(demo_mode_enabled=True), persistence_store=_demo_store())
+        ):
+            pytest.fail("Durable budget failure must prevent demo startup")
+
+
+async def test_twilio_hangup_during_final_close_is_normal() -> None:
+    socket = create_autospec(WebSocket, instance=True)
+    socket.close.side_effect = WebSocketDisconnect(code=1006)
+    await _close_media_socket(socket, code=1000)
+    socket.close.assert_awaited_once_with(code=1000)
+
+
+async def test_media_close_does_not_hide_programming_errors() -> None:
+    socket = create_autospec(WebSocket, instance=True)
+    socket.close.side_effect = RuntimeError("invalid state")
+    with pytest.raises(RuntimeError, match="invalid state"):
+        await _close_media_socket(socket, code=1011)
+
+
+@pytest.mark.parametrize("phase", ["budget", "menu", "selection"])
+def test_slow_webhook_fails_closed_before_menu_deadline(
+    phase: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even a slow ledger or persona read must leave time to return spoken TwiML."""
+    monkeypatch.setattr("realtime_voice_agent.main._WEBHOOK_TIMEOUT_SECONDS", 0.1)
+    store = _demo_store()
+    settings = _settings(demo_mode_enabled=True, demo_menu_timeout_seconds=45)
+    budget = InMemoryDemoBudgetStore(settings.to_demo_runtime_config())
+    release = threading.Event()
+    entered = threading.Event()
+    original_get = store.get_persona
+    original_check = budget.check
+
+    def delayed_get(persona_id: str) -> Persona | None:
+        entered.set()
+        release.wait(timeout=2)
+        return original_get(persona_id)
+
+    def delayed_check(call_key: str, *, caller_key: str) -> BudgetAvailability:
+        entered.set()
+        release.wait(timeout=2)
+        return original_check(call_key, caller_key=caller_key)
+
+    with TestClient(
+        create_app(settings, persistence_store=store, demo_budget_store=budget)
+    ) as client:
+        form = {"CallSid": "CA" + "a" * 32, "From": "+12025550101"}
+        path = "/voice"
+        if phase == "selection":
+            assert "<Gather" in _signed_post(client, path, form).text
+            path = "/select-persona"
+            form["Digits"] = "3"
+        if phase == "budget":
+            monkeypatch.setattr(budget, "check", delayed_check)
+        else:
+            monkeypatch.setattr(store, "get_persona", delayed_get)
+        try:
+            start = time.monotonic()
+            response = _signed_post(client, path, form)
+            assert time.monotonic() - start < 1.0
+            assert entered.is_set()
+            assert response.status_code == 200
+            assert "<Say" in response.text and "<Hangup" in response.text
+        finally:
+            release.set()
+        assert "<Hangup" in _signed_post(client, path, form).text
+        assert not store.sessions
+
+
+def test_claimed_slot_is_released_on_unexpected_persona_setup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _demo_store()
+    original_get = store.get_persona
+
+    def fail_load(persona_id: str) -> Persona | None:
+        raise RuntimeError("unexpected persona setup failure")
+
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True, demo_global_concurrency_limit=1),
+            persistence_store=store,
+        )
+    ) as client:
+        form = {"CallSid": "CA" + "a" * 32}
+        token = _reserve_demo_call(client, call_form=form, digit="3")
+        monkeypatch.setattr(store, "get_persona", fail_load)
+        with pytest.raises(RuntimeError, match="unexpected persona setup failure"):
+            with client.websocket_connect("/media", headers=_valid_media_headers()) as websocket:
+                websocket.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+                websocket.send_json(
+                    _start_message(
+                        custom_parameters={"demoReservation": token}, call_sid=form["CallSid"]
+                    )
+                )
+                websocket.receive_json()
+        monkeypatch.setattr(store, "get_persona", original_get)
+        assert "<Gather" in _signed_post(client, "/voice", {"CallSid": "CA" + "b" * 32}).text
+        assert not store.sessions

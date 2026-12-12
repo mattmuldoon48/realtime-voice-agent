@@ -17,6 +17,9 @@ from realtime_voice_agent.nova.events import (
     NovaProtocolError,
     NovaSessionState,
     OutputAudio,
+    TokenUsage,
+    UsageEvent,
+    UsageUnavailable,
     build_audio_content_start,
     build_audio_input,
     build_initialization_events,
@@ -24,6 +27,7 @@ from realtime_voice_agent.nova.events import (
     transition_state,
     validate_pcm16_chunk,
 )
+from realtime_voice_agent.nova.usage import NovaUsageAccumulator
 from realtime_voice_agent.transcript import FinalTranscript, TranscriptSpeaker
 
 
@@ -273,3 +277,112 @@ def test_state_machine_accepts_valid_lifecycle() -> None:
 def test_state_machine_rejects_invalid_transition() -> None:
     with pytest.raises(NovaProtocolError, match="invalid Nova session transition"):
         transition_state(NovaSessionState.NEW, NovaSessionState.ACTIVE)
+
+
+def _usage_body(*, speech: int = 10, completion: str = "completion-1") -> dict[str, Any]:
+    return {
+        "sessionId": "nova-session",
+        "promptName": "prompt",
+        "completionId": completion,
+        "details": {
+            "delta": {
+                "input": {"speechTokens": 2, "textTokens": 1},
+                "output": {"speechTokens": 3, "textTokens": 1},
+            },
+            "total": {
+                "input": {"speechTokens": speech, "textTokens": 4},
+                "output": {"speechTokens": 20, "textTokens": 5},
+            },
+        },
+        "totalInputTokens": speech + 4,
+        "totalOutputTokens": 25,
+        "totalTokens": speech + 29,
+    }
+
+
+def _parse_usage_body(body: dict[str, Any]) -> UsageEvent:
+    event = NovaEventParser().parse(json.dumps({"event": {"usageEvent": body}}).encode())
+    assert isinstance(event, UsageEvent)
+    return event
+
+
+def test_usage_event_preserves_official_identifiers_deltas_and_cumulative_totals() -> None:
+    event = _parse_usage_body(_usage_body())
+
+    assert (event.session_id, event.prompt_name, event.completion_id) == (
+        "nova-session",
+        "prompt",
+        "completion-1",
+    )
+    assert event.delta == TokenUsage(2, 1, 3, 1)
+    assert event.total == TokenUsage(10, 4, 20, 5)
+    assert (event.total_input_tokens, event.total_output_tokens, event.total_tokens) == (14, 25, 39)
+
+
+@pytest.mark.parametrize("counter", [-1, True, 1.5, "10", None, 2**63])
+@pytest.mark.parametrize("section", ["delta", "total"])
+def test_invalid_usage_counters_do_not_break_media_parsing(counter: object, section: str) -> None:
+    body = _usage_body()
+    body["details"][section]["input"]["speechTokens"] = counter
+    parser = NovaEventParser()
+
+    event = parser.parse(json.dumps({"event": {"usageEvent": body}}).encode())
+
+    assert event == UsageUnavailable()
+    assert parser.parse(b'{"event":{"completionEnd":{}}}') == CompletionEnded()
+
+
+@pytest.mark.parametrize("field", ["sessionId", "promptName", "completionId", "details"])
+def test_missing_usage_metadata_is_reported_unavailable(field: str) -> None:
+    body = _usage_body()
+    del body[field]
+
+    assert (
+        NovaEventParser().parse(json.dumps({"event": {"usageEvent": body}}).encode())
+        == UsageUnavailable()
+    )
+
+
+@pytest.mark.parametrize("field", ["totalInputTokens", "totalOutputTokens", "totalTokens"])
+def test_inconsistent_or_malformed_top_level_totals_are_not_counted(field: str) -> None:
+    body = _usage_body()
+    for invalid in (True, -1, 1.5, 999):
+        body[field] = invalid
+        assert (
+            NovaEventParser().parse(json.dumps({"event": {"usageEvent": body}}).encode())
+            == UsageUnavailable()
+        )
+
+
+def test_usage_high_water_marks_do_not_double_count_deltas_duplicates_or_completions() -> None:
+    usage = NovaUsageAccumulator()
+    usage.expect_generation(0)
+    first = _parse_usage_body(_usage_body())
+    second = _parse_usage_body(_usage_body(speech=16, completion="completion-2"))
+    for event in (first, first, second, first, second):
+        usage.observe(event)
+
+    assert usage.totals == TokenUsage(16, 4, 20, 5)
+    assert usage.status == "OBSERVED"
+    assert usage.observed_streams == usage.expected_streams == 1
+
+
+def test_usage_rotations_count_replayed_tokens_and_report_missing_streams() -> None:
+    from dataclasses import replace
+
+    usage = NovaUsageAccumulator()
+    usage.expect_generation(0)
+    assert usage.status == "MISSING"
+    first = _parse_usage_body(_usage_body())
+    usage.observe(first)
+    usage.expect_generation(1)
+    assert usage.status == "PARTIAL"
+
+    usage.observe(replace(first, generation=1))
+    assert usage.totals == TokenUsage(20, 8, 40, 10)
+    assert usage.status == "OBSERVED"
+    assert usage.observed_streams == usage.expected_streams == 2
+
+    usage.observe(UsageUnavailable(generation=0))
+    assert usage.status == "PARTIAL"
+    assert usage.totals == TokenUsage(20, 8, 40, 10)

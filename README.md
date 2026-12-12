@@ -1,6 +1,6 @@
 # Real-Time Voice Agent
 
-A production-minded Python service that connects a live Twilio phone call to Amazon Nova 2 Sonic over a full-duplex audio stream. It handles telephony authentication, stateful audio conversion, model streaming, interruption, session continuation, DynamoDB persistence, and CloudWatch telemetry without blocking the media path.
+This Python service connects an inbound Twilio call to Amazon Nova 2 Sonic. Callers choose one of four personas and can interrupt the agent mid-sentence. The [public demo](ops/ec2/README.md) runs on a single ARM64 EC2 instance behind CloudFront and accepts one conversation at a time.
 
 **Live project page:** [mattmuldoon48.github.io/realtime-voice-agent](https://mattmuldoon48.github.io/realtime-voice-agent/)
 
@@ -13,10 +13,10 @@ Before publishing, `python scripts/build_site.py` packages the page into `dist/s
 - **Real-time bidirectional audio:** Twilio G.711 μ-law at 8 kHz ↔ Nova PCM16LE at 16/24 kHz.
 - **Per-call isolation:** one `CallSession` owns stream IDs, resamplers, bounded queues, tasks, persistence ordering, and cleanup.
 - **Configurable domain personas:** versioned prompts and voices live in DynamoDB; a JSON catalog imports multiple personas without a deployment.
-- **Safe inbound public demo:** one Twilio number presents a four-persona DTMF menu, spoken privacy warning, rate/capacity/budget admission, and a five-minute duration limit.
-- **Conversation lifecycle:** session outcomes and aggregate turn counts persist with deterministic ordering and TTL retention; public-demo transcript text defaults off.
-- **Operational controls:** structured redacted logs, low-cardinality metrics, alarms, a reliability dashboard, and bounded background workers.
-- **Security at the edge:** Twilio signatures, Account SID, media format, and opaque demo reservations are validated before backend access.
+- **Safe inbound public demo:** one Twilio number presents a four-persona DTMF menu, spoken privacy warning, durable admission budget, bounded menu retries, inactivity handling, and a three-minute total-call deadline.
+- **Conversation lifecycle:** session outcomes, aggregate turn counts, and observed Nova token usage persist with deterministic ordering and TTL retention; public-demo transcript text defaults off.
+- **Operational controls:** redacted local logs, bounded background workers and optional CloudWatch metrics, alarms and dashboards.
+- **Security at the edge:** the service verifies signed webhooks before admission and checks the stream signature, Account SID, media format and reservation before starting Nova.
 - **Resilient streaming:** barge-in clears stale playback; long calls rotate Nova sessions while retaining bounded conversation history.
 
 ```mermaid
@@ -27,12 +27,13 @@ flowchart LR
     Twilio <-->|signed WSS /media<br/>μ-law 8 kHz| Session[CallSession]
     Admission --> Session
     Session <-->|PCM16LE<br/>16 kHz in / 24 kHz out| Nova[Amazon Nova 2 Sonic]
-    Session -->|bounded worker| Dynamo[(DynamoDB<br/>personas, sessions, transcripts)]
-    Session -->|bounded worker| CloudWatch[CloudWatch<br/>logs, metrics, alarms]
+    Admission -->|limits and personas| Dynamo[(DynamoDB<br/>personas, sessions, optional transcripts)]
+    Session -->|bounded worker| Dynamo
+    Session -.->|optional| CloudWatch[CloudWatch<br/>logs, metrics, alarms]
     Admin[Local admin CLI] --> Dynamo
 ```
 
-**Tech stack:** Python 3.12, FastAPI, Uvicorn, Twilio Media Streams, Amazon Bedrock Nova 2 Sonic, DynamoDB, CloudWatch, AWS CDK, ECS/Fargate, CloudFront, pytest, Ruff, mypy, and `uv`.
+**Tech stack:** Python 3.12, FastAPI, Uvicorn, Twilio Media Streams, Amazon Bedrock Nova 2 Sonic, DynamoDB, EC2, CloudFront, CloudFormation, pytest, Ruff, mypy, and `uv`. An optional AWS CDK deployment uses ECS/Fargate and CloudWatch.
 
 ## Quick start
 
@@ -42,7 +43,7 @@ brew install portaudio
 
 uv python install 3.12
 uv sync --all-groups --frozen
-cp .env.example .env
+cp -n .env.example .env
 ```
 
 Set these values in the ignored `.env`:
@@ -54,11 +55,11 @@ TWILIO_AUTH_TOKEN=YOUR_TWILIO_AUTH_TOKEN
 PUBLIC_BASE_URL=https://YOUR_PUBLIC_HOST
 PUBLIC_MEDIA_WS_URL=wss://YOUR_PUBLIC_HOST/media
 DEMO_MODE_ENABLED=true
-DEMO_MAX_CALL_DURATION_SECONDS=300
+DEMO_MAX_CALL_DURATION_SECONDS=180
 DEMO_PERSIST_TRANSCRIPTS=false
 ```
 
-Use the AWS credential provider chain; do not put AWS keys in `.env`. Then bootstrap the data model and personas:
+Use a non-root AWS identity and keep AWS keys out of `.env`. The commands below assume empty tables. On an existing deployment, check the stored versions before importing updates or activating a persona.
 
 ```bash
 uv run python scripts/admin.py tables ensure
@@ -67,28 +68,31 @@ uv run python scripts/admin.py personas list
 uv run python scripts/admin.py personas activate care-coordinator --expected-version 1
 ```
 
-Run the service and expose it through a TLS-capable public endpoint such as ngrok:
+For local testing, start a TLS tunnel such as `ngrok http 8000` in a separate terminal. Use its current host in both public URLs in `.env` before starting the service.
 
 ```bash
 uv run uvicorn realtime_voice_agent.main:app --app-dir src --host 0.0.0.0 --port 8000
-ngrok http 8000
 ```
 
 Configure one voice-capable Twilio number's incoming webhook as `POST https://YOUR_PUBLIC_HOST/voice`. Demo mode speaks the safety disclaimer and presents the configured persona menu before returning `<Connect><Stream>` for `wss://YOUR_PUBLIC_HOST/media`. This service has no outbound-call path.
 
 ## Public demo flow
 
-1. Twilio signs `POST /voice`. The application validates the exact public URL, HMACs and discards the caller/call identifiers, applies the rolling caller limit, then checks global capacity and call-start budget.
-2. The caller hears the portfolio/privacy disclaimer and presses one digit for Care Coordinator, Financial Services Assistant, Travel Concierge, or History Guide.
+1. Twilio signs `POST /voice`. The application validates the exact public URL, HMACs the caller/call identifiers, applies the rolling caller limit and global capacity check, then atomically charges the durable admission budget before presenting the menu.
+2. The caller hears the portfolio/privacy disclaimer and presses one digit for Care Coordinator, Financial Services Assistant, Travel Concierge, or History Guide. The menu allows at most three selections within 45 seconds; retries do not reset its deadline.
 3. Signed `POST /select-persona` maps the digit to a configured persona ID, reloads its current version from DynamoDB, and reserves one short-lived global slot.
 4. Twilio receives `<Connect><Stream>` with only an opaque reservation parameter. Persona IDs and prompts are not placed in the media URL.
 5. `/media` validates the WebSocket signature, Account SID, fixed μ-law format, reservation, and selected persona version before persistence or Nova starts.
 6. `CallSession` sends one interactive `Hello` text turn to Nova before opening caller audio, causing Nova to greet in the selected voice.
 7. The selected persona stays in the same codec, Nova, persistence, and telemetry pipeline used by the non-demo path; continuation streams do not repeat the greeting.
-8. The duration guard performs bounded idempotent cleanup after `DEMO_MAX_CALL_DURATION_SECONDS`; the default is five minutes.
+8. The duration guard performs bounded idempotent cleanup at the original entry deadline (`DEMO_MAX_CALL_DURATION_SECONDS`, default 180 seconds), not three minutes after menu selection. Inactive conversations receive a short check-in after 45 seconds and disconnect after a further 15 seconds without caller activity.
 9. Capacity, rolling budget, and caller-rate rejection paths speak a short message and hang up without opening Nova.
 
-The controls are application-level cost bounds, not billing guarantees. Twilio begins charging before the webhook runs. Configure Twilio Usage Triggers, balance alerts, geographic permissions, and AWS Budgets separately.
+Twilio may bill answered calls even if the caller hangs up at the menu or never reaches Nova. Configure Twilio Usage Triggers, balance alerts, geographic permissions, and AWS Budgets separately.
+
+The default rolling 24-hour allowance is 3 admissions per caller and 10 total. These limits include menu-only calls and abandoned menus. DynamoDB applies both limits in one conditional ledger update. The ledger uses keyed hashes and survives restarts. Replaying a call ID cannot buy a new deadline. A separate hourly attempt limit and the active-call leases run in memory.
+
+Deadlines are enforced by the application at callbacks, during setup, and on active media. Twilio's remote menu speech, callback delivery, and bounded cleanup can outlast a deadline; these controls are not an exact PSTN billing cutoff.
 
 See [`docs/architecture.md`](docs/architecture.md) for component boundaries, state machines, persistence schemas, failure behavior, and design rationale.
 
@@ -108,6 +112,8 @@ When demo mode is disabled, calls continue to use the active-persona pointer.
 - Financial Services Assistant
 - Travel Concierge
 - History Guide
+
+The catalog asks for one or two short sentences and at most one focused question, without sacrificing safety guidance. Existing DynamoDB personas are not changed by deploying code: re-run `personas import --file config/personas.example.json` to apply these prompts.
 
 Importing a catalog is idempotent for unchanged entries. Changed entries use the stored version as the optimistic-concurrency precondition and create a new version. Activation is explicit:
 
@@ -138,9 +144,9 @@ The voice ID must be supported by Nova 2 Sonic in the selected Region.
 | Runtime | `APP_ENV`, `LOG_LEVEL`, `SERVICE_NAME` |
 | AWS/Nova | `AWS_PROFILE`, `AWS_REGION`, `NOVA_MODEL_ID`, `NOVA_VOICE_ID`, sample rates, chunk size, rotation interval |
 | Twilio | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_VALIDATE_SIGNATURES`, public HTTPS/WSS URLs |
-| Public demo | mode flag, DTMF-to-persona mapping, duration, caller window, global concurrency, rolling call budget, reservation TTL, transcript persistence |
+| Public demo | mode flag, DTMF-to-persona mapping, total duration, menu attempts/deadline, inactivity/grace, caller window, global concurrency, durable rolling admission budget, reservation TTL, transcript persistence |
 | DynamoDB | persona/session/transcript table names, retention, persistence queue and retry limits |
-| CloudWatch | enable flag, log group/stream, metric namespace, telemetry queue and retry limits |
+| CloudWatch | metric publishing flag, independent direct-log publishing flag, log group/stream, metric namespace, telemetry queue and retry limits |
 | Backpressure | malformed-frame limit, inbound/outbound audio bounds, cleanup timeouts |
 
 Configuration is validated before paid model streaming. `STORE_PHONE_NUMBERS=true` is rejected; the current persistence contract deliberately does not store phone numbers.
@@ -149,14 +155,15 @@ Configuration is validated before paid model streaming. `STORE_PHONE_NUMBERS=tru
 
 ### AWS
 
-The selected identity needs the minimum actions for the enabled path:
+Separate bootstrap permissions from runtime access. The [EC2 host template](ops/ec2/host.yml) scopes the worker to the resources it uses.
 
-- `bedrock:InvokeModelWithBidirectionalStream` for `amazon.nova-2-sonic-v1:0`
-- DynamoDB table administration for bootstrap, then item/query operations for runtime
+- `bedrock:InvokeModel` on `amazon.nova-2-sonic-v1:0` for the [bidirectional streaming API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModelWithBidirectionalStream.html)
+- DynamoDB table administration for bootstrap. The EC2 worker reads table metadata, personas and the admission ledger, then writes ledger and session updates.
+- `ssm:GetParameter` on the demo signing parameter for the EC2 worker
 - CloudWatch Logs and `cloudwatch:PutMetricData` when CloudWatch publishing is enabled
 - CloudWatch alarm/dashboard administration only for the observability bootstrap command
 
-Confirm the model is available in the selected Region. The application uses the standard AWS credential provider chain and never reads raw AWS access keys from application settings.
+Confirm the model is available in the selected Region. Local runs use the AWS credential provider chain. The EC2 systemd unit sets `NOVA_USE_EC2_ROLE=true` so the Nova client can obtain short-lived instance credentials through IMDSv2.
 
 Run a direct Nova microphone/speaker check independently of Twilio:
 
@@ -193,7 +200,7 @@ Three DynamoDB tables separate access patterns:
 - `RealtimeVoiceAgentSessions`: lifecycle metadata keyed by application session ID, with `CallSidIndex` for Twilio call lookup.
 - `RealtimeVoiceAgentTranscriptTurns`: FINAL turns keyed by session ID and numeric turn number.
 
-The default TTL is seven days. Retrieve a transcript locally rather than exposing a public administration endpoint:
+Session and transcript rows have a seven-day default TTL. The admission ledger has its own rolling expiration.
 
 With the default `DEMO_PERSIST_TRANSCRIPTS=false`, public-demo sessions retain lifecycle metadata, selected persona version, outcomes, and aggregate turn counts but do not write transcript-content rows. The disclaimer still instructs callers not to provide sensitive information.
 
@@ -204,7 +211,7 @@ uv run python scripts/admin.py transcripts get --call-sid TWILIO_CALL_SID
 
 ## Observability
 
-Local logs are newline-delimited JSON. The sanitizer recursively redacts auth material, credentials, phone fields, prompts, raw audio, and transcript text. Twilio identifiers are hashed before logging.
+Local logs are newline-delimited JSON. The sanitizer recursively redacts auth material, credentials, phone fields, prompts, raw audio, and transcript text. Twilio identifiers are hashed before logging. Per-frame success logs are DEBUG-only; INFO retains lifecycle summaries and errors.
 
 Enable CloudWatch in `.env`, then create/update the log group, alarms, and dashboard:
 
@@ -217,23 +224,35 @@ uv run python scripts/observability.py bootstrap
 
 Metrics use only bounded `Environment`, `Component`, and optional `Outcome` dimensions. Call, session, stream, phone, and persona identifiers are intentionally excluded from metric dimensions.
 
+`CLOUDWATCH_LOGS_ENABLED=false` disables direct application log delivery without disabling custom metrics. The CDK deployment sets this flag because ECS already forwards stdout to CloudWatch; enabling both paths duplicates application logs. Local runs can enable direct delivery when no host log collector exists.
+
+Terminal session records and aggregate completion logs contain observed input/output speech/text token totals. `nova_usage_status` is `MISSING`, `PARTIAL`, or `OBSERVED`, with observed/expected stream counts. Counters include continuation streams and avoid summing cumulative totals repeatedly. `OBSERVED` means telemetry was received, not that the final bill is complete: reconcile with Bedrock and Twilio billing. No extra per-call CloudWatch metric dimensions are created.
+
 ## Deployment
 
-Local Uvicorn plus a TLS tunnel is the shortest path for development. The optional CDK deployment uses exactly one ECS/Fargate task behind an Application Load Balancer and CloudFront, with Secrets Manager credentials, least-privilege task permissions, and non-root container execution. The single-task invariant makes the in-process concurrency and budget limits global; task autoscaling is intentionally disabled until a shared atomic lease store exists.
+The [single-instance EC2 deployment](ops/ec2/README.md) uses a CloudFront VPC origin and one ARM64 worker. It allows one active or reserved media session at a time. The role retrieves the Twilio signing configuration from Parameter Store at startup.
+
+Local Uvicorn plus a TLS tunnel is the shortest path for development. The optional CDK deployment uses exactly one ARM64 ECS/Fargate task (0.25 vCPU, 512 MiB) behind an Application Load Balancer and CloudFront, with Secrets Manager credentials, least-privilege task permissions, and non-root container execution. Container Insights is disabled; standard ECS service metrics and application metrics remain available. The single-task invariant makes process-local concurrency and caller-rate limits global; task autoscaling is intentionally disabled until a shared atomic lease store exists. The admission budget is durable independently of that invariant.
 
 ```bash
-uv run cdk synth -c environment=deployment
+npx aws-cdk@2.1150.0 synth -c environment=deployment
 ```
 
 For a deployment with an existing Twilio secret:
 
 ```bash
-uv run cdk synth \
+npx aws-cdk@2.1150.0 synth \
   -c environment=deployment \
   -c twilioSecretName=YOUR_SECRET_NAME
 ```
 
 Review synthesized resources and costs before deployment.
+
+For Fargate, validate the two-call workload and monitor CPU, memory, queue overflow and first-audio latency after deployment. Rotation defaults to 420 seconds, beyond the demo deadline but below the configured 450-second safety ceiling for longer non-demo calls.
+
+A local ARM64 container check at 0.25 CPU/512 MiB sustained two real WebSocket connections for 60 seconds, processing 3,000 inbound and outbound audio frames per call without queue failure. Peak process RSS was 73.1 MiB; synthetic clients and synthetic upstream audio shared the same CPU quota. This verifies the local network/codec path, not live Bedrock/Twilio latency.
+
+Use CDK only for the Fargate path. For the EC2 demo, follow the [image update and verification steps](ops/ec2/README.md#ship-an-update-to-the-same-host). Import changed persona definitions separately. Existing `.env` overrides take precedence over new defaults. Provider billing alerts, Twilio Usage Triggers, and notification recipients still require account-specific setup; this repository does not configure them automatically.
 
 ## Quality gates
 
@@ -244,6 +263,7 @@ uv lock --check
 uv sync --all-groups --frozen
 uv run ruff format --check .
 uv run ruff check .
+uv run python scripts/check_site.py
 uv run mypy src
 uv run pytest
 ```
@@ -255,17 +275,18 @@ The suite covers audio conversion, protocol parsing, signature rejection, lifecy
 ```text
 config/personas.example.json       example domain persona catalog
 docs/architecture.md               design and operational rationale
+ops/ec2/                            CloudFormation templates and EC2 release scripts
 scripts/admin.py                    local persona/table/transcript CLI
 scripts/nova_smoke.py               direct Nova audio smoke test
 scripts/observability.py            CloudWatch bootstrap CLI
 src/realtime_voice_agent/
   admin/                            local administration
   audio/                            μ-law/PCM conversion and resampling
-  demo.py                           public-demo rate, capacity, budget, and lease controller
+  demo.py                           public-demo admission, deadlines, capacity, and leases
   deployment/                       AWS CDK application and stack
   nova/                             protocol, SDK transport, continuation
   observability/                    logging, metrics, CloudWatch workers
-  persistence/                      DynamoDB models, ports, implementation
+  persistence/                      DynamoDB personas, sessions, transcripts, and durable demo budget
   telephony/                        Twilio events, webhook, CallSession
   config.py                         validated environment boundary
   main.py                           FastAPI composition root
@@ -275,13 +296,13 @@ tests/unit/                         deterministic behavioral tests
 
 ## Security and privacy posture
 
-- No AWS keys, Twilio credentials, phone numbers, real call IDs, raw audio, or transcripts belong in Git.
+- Keep AWS keys, Twilio credentials, private caller numbers, real call IDs, raw audio and transcripts out of Git. The site publishes the dedicated demo number.
 - `/voice`, `/select-persona`, and `/media` fail closed on invalid signatures.
-- Media format, Account SID, opaque reservation, and selected persona version are validated before model or persistence work.
-- Caller phone/call values become HMAC keys in memory and are never logged or persisted.
+- The service verifies the media format, Account SID, reservation and selected persona version before creating a demo session or starting Nova.
+- The expiring admission ledger stores keyed hashes of caller and call identifiers with admission timestamps. The hourly attempt counters stay in memory.
 - Demo transcript-content persistence defaults off.
 - Blocking DynamoDB and CloudWatch calls are kept out of per-frame loops.
-- Every queue, reservation, duration, retry, and cleanup wait is bounded.
+- Queue sizes, reservation lifetimes and the demo call duration have explicit limits.
 - Raw audio and transcript text are not logged by default.
 - Administration and transcript retrieval remain local-only.
 - This project is not a compliance certification and should not be used for production regulated data without a separate threat model, controls review, and operational program.

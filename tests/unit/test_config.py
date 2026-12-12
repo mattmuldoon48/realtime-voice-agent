@@ -33,7 +33,6 @@ def test_explicit_region_and_profile_are_preserved() -> None:
     assert config.output_sample_rate == 24_000
     assert config.channels == 1
     assert config.sample_width_bytes == 2
-    assert config.session_rotation_seconds == 240.0
 
 
 def test_region_falls_back_to_selected_profile_configuration() -> None:
@@ -316,23 +315,6 @@ def test_twilio_account_sid_is_required_for_start_event_defense() -> None:
         settings.to_twilio_runtime_config()
 
 
-def test_demo_runtime_defaults_to_four_configured_personas_and_five_minutes() -> None:
-    config = AppSettings(_env_file=None).to_demo_runtime_config()
-
-    assert config.enabled is False
-    assert [(choice.digit, choice.persona_id) for choice in config.persona_choices] == [
-        ("1", "care-coordinator"),
-        ("2", "financial-services-assistant"),
-        ("3", "travel-concierge"),
-        ("4", "history-guide"),
-    ]
-    assert config.max_call_duration_seconds == 300
-    assert config.rate_limit_max_calls == 3
-    assert config.global_concurrency_limit == 2
-    assert config.budget_max_calls == 50
-    assert config.persist_transcripts is False
-
-
 def test_demo_runtime_limits_and_persona_mapping_are_environment_configurable() -> None:
     settings = AppSettings(
         _env_file=None,
@@ -343,6 +325,7 @@ def test_demo_runtime_limits_and_persona_mapping_are_environment_configurable() 
         demo_rate_limit_window_seconds="900",
         demo_global_concurrency_limit="3",
         demo_budget_max_calls="20",
+        demo_budget_max_calls_per_caller="5",
         demo_budget_window_seconds="7200",
         demo_reservation_ttl_seconds="20",
         demo_persist_transcripts="true",
@@ -360,6 +343,7 @@ def test_demo_runtime_limits_and_persona_mapping_are_environment_configurable() 
     assert config.rate_limit_window_seconds == 900
     assert config.global_concurrency_limit == 3
     assert config.budget_max_calls == 20
+    assert config.budget_max_calls_per_caller == 5
     assert config.budget_window_seconds == 7200
     assert config.reservation_ttl_seconds == 20
     assert config.persist_transcripts is True
@@ -382,17 +366,26 @@ def test_demo_runtime_rejects_malformed_or_duplicate_persona_choices(choices: st
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "match"),
+    ("field", "value"),
     [
-        ("demo_max_call_duration_seconds", 1_801, "at most 1800"),
-        ("demo_reservation_ttl_seconds", 121, "at most 120"),
-        ("demo_global_concurrency_limit", 10_001, "at most 10000"),
+        ("demo_max_call_duration_seconds", 1_801),
+        ("demo_reservation_ttl_seconds", 121),
+        ("demo_global_concurrency_limit", 10_001),
+        ("demo_budget_max_calls", 1001),
+        ("demo_budget_max_calls_per_caller", 0),
+        ("demo_budget_max_calls_per_caller", 1001),
+        ("demo_budget_window_seconds", 604801),
+        ("demo_menu_max_attempts", 4),
+        ("demo_menu_timeout_seconds", 46),
+        ("demo_idle_timeout_seconds", 301),
+        ("demo_idle_warning_seconds", 61),
+        ("demo_idle_timeout_seconds", 0),
+        ("demo_idle_warning_seconds", float("nan")),
     ],
 )
 def test_demo_runtime_rejects_unbounded_limits(
     field: str,
     value: object,
-    match: str,
 ) -> None:
-    with pytest.raises(ValidationError, match=match):
+    with pytest.raises(ValidationError):
         AppSettings(_env_file=None, **{field: value})

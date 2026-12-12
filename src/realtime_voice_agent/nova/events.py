@@ -77,6 +77,38 @@ class InterruptionStarted:
 
 
 @dataclass(frozen=True, slots=True)
+class TokenUsage:
+    """Nonnegative modality counters reported by Nova, not a billing record."""
+
+    input_speech_tokens: int = 0
+    input_text_tokens: int = 0
+    output_speech_tokens: int = 0
+    output_text_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class UsageEvent:
+    """Official incremental and cumulative usage for one Nova session."""
+
+    session_id: str
+    prompt_name: str
+    completion_id: str
+    delta: TokenUsage
+    total: TokenUsage
+    total_input_tokens: int
+    total_output_tokens: int
+    total_tokens: int
+    generation: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class UsageUnavailable:
+    """A stream's usage could not be parsed or fully drained."""
+
+    generation: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ContinuationStarted:
     """A replacement Nova stream is starting before the current stream retires."""
 
@@ -110,6 +142,8 @@ type NovaServerEvent = (
     | ContinuationStarted
     | ContinuationSucceeded
     | ContinuationFailed
+    | UsageEvent
+    | UsageUnavailable
 )
 
 
@@ -335,6 +369,12 @@ class NovaEventParser:
     def parse(self, payload: bytes) -> NovaServerEvent | None:
         """Return one stable domain event or ignore an unsupported protocol event."""
         event = _decode_event(payload)
+        if "usageEvent" in event:
+            try:
+                return _parse_usage(event["usageEvent"])
+            except NovaProtocolError:
+                # Bad telemetry must not terminate otherwise healthy media.
+                return UsageUnavailable()
 
         audio_output = event.get("audioOutput")
         if audio_output is not None:
@@ -426,6 +466,58 @@ class NovaEventParser:
             text=text,
             source_event_id=content_id,
         )
+
+
+def _usage_counter(value: dict[object, object], field: str) -> int:
+    counter = value.get(field)
+    if type(counter) is not int or not 0 <= counter <= 2**63 - 1:
+        raise NovaProtocolError(f"Nova usageEvent has invalid {field}")
+    return counter
+
+
+def _usage_modalities(value: object) -> TokenUsage:
+    if not isinstance(value, dict):
+        raise NovaProtocolError("Nova usageEvent counters must be an object")
+    input_usage, output_usage = value.get("input"), value.get("output")
+    if not isinstance(input_usage, dict) or not isinstance(output_usage, dict):
+        raise NovaProtocolError("Nova usageEvent requires input and output counters")
+    return TokenUsage(
+        input_speech_tokens=_usage_counter(input_usage, "speechTokens"),
+        input_text_tokens=_usage_counter(input_usage, "textTokens"),
+        output_speech_tokens=_usage_counter(output_usage, "speechTokens"),
+        output_text_tokens=_usage_counter(output_usage, "textTokens"),
+    )
+
+
+def _parse_usage(value: object) -> UsageEvent:
+    if not isinstance(value, dict) or not isinstance(value.get("details"), dict):
+        raise NovaProtocolError("Nova usageEvent requires details")
+    details = value["details"]
+    delta = _usage_modalities(details.get("delta"))
+    total = _usage_modalities(details.get("total"))
+    input_tokens = _usage_counter(value, "totalInputTokens")
+    output_tokens = _usage_counter(value, "totalOutputTokens")
+    tokens = _usage_counter(value, "totalTokens")
+    if (
+        input_tokens != total.input_speech_tokens + total.input_text_tokens
+        or output_tokens != total.output_speech_tokens + total.output_text_tokens
+        or tokens != input_tokens + output_tokens
+        or delta.input_speech_tokens > total.input_speech_tokens
+        or delta.input_text_tokens > total.input_text_tokens
+        or delta.output_speech_tokens > total.output_speech_tokens
+        or delta.output_text_tokens > total.output_text_tokens
+    ):
+        raise NovaProtocolError("Nova usageEvent counters are inconsistent")
+    return UsageEvent(
+        session_id=_required_event_str(value, "sessionId", "usageEvent"),
+        prompt_name=_required_event_str(value, "promptName", "usageEvent"),
+        completion_id=_required_event_str(value, "completionId", "usageEvent"),
+        delta=delta,
+        total=total,
+        total_input_tokens=input_tokens,
+        total_output_tokens=output_tokens,
+        total_tokens=tokens,
+    )
 
 
 def _is_interruption_control(text: str) -> bool:

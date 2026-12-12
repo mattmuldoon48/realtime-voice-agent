@@ -86,7 +86,7 @@ class RealtimeVoiceAgentStack(Stack):
             ],
         )
         cluster = ecs.Cluster(
-            self, "Cluster", vpc=vpc, container_insights_v2=ecs.ContainerInsights.ENABLED
+            self, "Cluster", vpc=vpc, container_insights_v2=ecs.ContainerInsights.DISABLED
         )
 
         load_balancer_security_group = ec2.SecurityGroup(
@@ -179,10 +179,10 @@ class RealtimeVoiceAgentStack(Stack):
         task_definition = ecs.FargateTaskDefinition(
             self,
             "TaskDefinition",
-            cpu=512,
-            memory_limit_mib=1024,
+            cpu=256,
+            memory_limit_mib=512,
             runtime_platform=ecs.RuntimePlatform(
-                cpu_architecture=ecs.CpuArchitecture.X86_64,
+                cpu_architecture=ecs.CpuArchitecture.ARM64,
                 operating_system_family=ecs.OperatingSystemFamily.LINUX,
             ),
         )
@@ -197,7 +197,7 @@ class RealtimeVoiceAgentStack(Stack):
             "Application",
             image=ecs.ContainerImage.from_asset(
                 str(Path(__file__).resolve().parents[3]),
-                platform=ecr_assets.Platform.LINUX_AMD64,
+                platform=ecr_assets.Platform.LINUX_ARM64,
             ),
             command=[
                 "uvicorn",
@@ -212,6 +212,7 @@ class RealtimeVoiceAgentStack(Stack):
                 "APP_ENV": environment_name,
                 "AWS_REGION": self.region,
                 "CLOUDWATCH_ENABLED": "true",
+                "CLOUDWATCH_LOGS_ENABLED": "false",
                 "CLOUDWATCH_LOG_GROUP": log_group.log_group_name,
                 "CLOUDWATCH_LOG_STREAM": "application",
                 "CLOUDWATCH_METRIC_NAMESPACE": _METRIC_NAMESPACE,
@@ -222,15 +223,20 @@ class RealtimeVoiceAgentStack(Stack):
                     "3:travel-concierge,"
                     "4:history-guide"
                 ),
-                "DEMO_MAX_CALL_DURATION_SECONDS": "300",
+                "DEMO_MAX_CALL_DURATION_SECONDS": "180",
                 "DEMO_RATE_LIMIT_MAX_CALLS": "3",
                 "DEMO_RATE_LIMIT_WINDOW_SECONDS": "3600",
                 "DEMO_GLOBAL_CONCURRENCY_LIMIT": "2",
-                "DEMO_BUDGET_MAX_CALLS": "50",
+                "DEMO_BUDGET_MAX_CALLS": "10",
                 "DEMO_BUDGET_WINDOW_SECONDS": "86400",
                 "DEMO_RESERVATION_TTL_SECONDS": "30",
+                "DEMO_MENU_MAX_ATTEMPTS": "3",
+                "DEMO_MENU_TIMEOUT_SECONDS": "45",
+                "DEMO_IDLE_TIMEOUT_SECONDS": "45",
+                "DEMO_IDLE_WARNING_SECONDS": "15",
                 "DEMO_PERSIST_TRANSCRIPTS": "false",
                 "NOVA_MODEL_ID": _MODEL_ID,
+                "NOVA_SESSION_ROTATION_SECONDS": "420",
                 "PERSONAS_TABLE": personas_table,
                 "PUBLIC_BASE_URL": public_base_url,
                 "PUBLIC_MEDIA_WS_URL": public_media_ws_url,
@@ -310,7 +316,6 @@ class RealtimeVoiceAgentStack(Stack):
         self._grant_runtime_permissions(
             task_definition=task_definition,
             environment_name=environment_name,
-            log_group=log_group,
             personas_table=personas_table,
             sessions_table=sessions_table,
             transcripts_table=transcripts_table,
@@ -326,7 +331,6 @@ class RealtimeVoiceAgentStack(Stack):
         self,
         *,
         task_definition: ecs.FargateTaskDefinition,
-        log_group: logs.LogGroup,
         environment_name: str,
         personas_table: str,
         sessions_table: str,
@@ -365,6 +369,17 @@ class RealtimeVoiceAgentStack(Stack):
         )
         task_role.add_to_principal_policy(
             iam.PolicyStatement(
+                actions=["dynamodb:GetItem"],
+                resources=[self._table_arn(sessions_table)],
+                conditions={
+                    "ForAllValues:StringEquals": {
+                        "dynamodb:LeadingKeys": [f"demo-budget#{environment_name}"]
+                    }
+                },
+            )
+        )
+        task_role.add_to_principal_policy(
+            iam.PolicyStatement(
                 actions=["dynamodb:PutItem", "dynamodb:UpdateItem"],
                 resources=[self._table_arn(sessions_table)],
             )
@@ -380,21 +395,6 @@ class RealtimeVoiceAgentStack(Stack):
                 actions=["cloudwatch:PutMetricData"],
                 resources=["*"],
                 conditions={"StringEquals": {"cloudwatch:namespace": _METRIC_NAMESPACE}},
-            )
-        )
-        task_role.add_to_principal_policy(
-            iam.PolicyStatement(
-                actions=["logs:CreateLogStream", "logs:PutLogEvents"],
-                resources=[
-                    self.format_arn(
-                        service="logs",
-                        resource="log-group",
-                        resource_name=(
-                            f"{log_group.log_group_name}:log-stream:application-{environment_name}"
-                        ),
-                        arn_format=ArnFormat.COLON_RESOURCE_NAME,
-                    )
-                ],
             )
         )
 

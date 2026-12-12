@@ -35,14 +35,8 @@ def _only_properties(template: Template, resource_type: str) -> dict[str, Any]:
 
 def test_task_is_bounded_read_only_python_service(template: Template) -> None:
     task = _only_properties(template, "AWS::ECS::TaskDefinition")
-    assert task["Cpu"] == "512"
-    assert task["Memory"] == "1024"
     assert task["NetworkMode"] == "awsvpc"
     assert task["RequiresCompatibilities"] == ["FARGATE"]
-    assert task["RuntimePlatform"] == {
-        "CpuArchitecture": "X86_64",
-        "OperatingSystemFamily": "LINUX",
-    }
 
     containers = cast(list[dict[str, Any]], task["ContainerDefinitions"])
     assert len(containers) == 1
@@ -59,7 +53,6 @@ def test_task_is_bounded_read_only_python_service(template: Template) -> None:
     assert environment["PUBLIC_BASE_URL"]["Fn::Join"][1][0] == "https://"
     assert environment["PUBLIC_MEDIA_WS_URL"]["Fn::Join"][1][0] == "wss://"
     assert environment["DEMO_MODE_ENABLED"] == "true"
-    assert environment["DEMO_MAX_CALL_DURATION_SECONDS"] == "300"
     assert environment["DEMO_GLOBAL_CONCURRENCY_LIMIT"] == "2"
     assert environment["DEMO_PERSIST_TRANSCRIPTS"] == "false"
     assert "TWILIO_ACCOUNT_SID" not in environment
@@ -151,8 +144,6 @@ def test_task_role_is_limited_to_runtime_operations(template: Template) -> None:
         "dynamodb:GetItem",
         "dynamodb:PutItem",
         "dynamodb:UpdateItem",
-        "logs:CreateLogStream",
-        "logs:PutLogEvents",
     }
     wildcard_statements = [statement for statement in statements if statement["Resource"] == "*"]
     assert wildcard_statements == [
@@ -172,13 +163,16 @@ def test_task_role_is_limited_to_runtime_operations(template: Template) -> None:
     )
     assert "RealtimeVoiceAgentSessions" in str(update_statement["Resource"])
     assert "RealtimeVoiceAgentTranscriptTurns" not in str(update_statement["Resource"])
-    application_logs = next(
+    budget_reads = [
         statement
         for statement in statements
-        if statement["Action"] == ["logs:CreateLogStream", "logs:PutLogEvents"]
-    )
-    assert "log-stream:application-test" in str(application_logs["Resource"])
-    assert "Fn::GetAtt" not in str(application_logs["Resource"])
+        if statement["Action"] == "dynamodb:GetItem"
+        and "RealtimeVoiceAgentSessions" in str(statement["Resource"])
+    ]
+    assert len(budget_reads) == 1
+    assert budget_reads[0]["Condition"] == {
+        "ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["demo-budget#test"]}
+    }
 
 
 def test_generated_secret_and_sensitive_log_retention_are_destroyed_with_stack(

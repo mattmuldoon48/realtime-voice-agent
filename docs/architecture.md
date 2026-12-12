@@ -23,18 +23,20 @@ flowchart TB
     Personas[(DynamoDB Personas)]
     Sessions[(DynamoDB Sessions)]
     Turns[(DynamoDB Transcript Turns)]
-    Telemetry[CloudWatch Logs, Metrics, Alarms, Dashboard]
+    Telemetry[Optional CloudWatch logs, metrics and alarms]
     Admin[Local administration CLI]
 
     Caller <--> Twilio
-    Twilio -->|signed POST /voice| App
+    Twilio -->|signed POST /voice and /select-persona| App
     Twilio <-->|signed WSS /media| Session
     App --> Session
     Session <-->|bidirectional event stream| Nova
+    App -->|menu and selection| Personas
+    App -->|admission ledger| Sessions
     Session --> Personas
     Session --> Sessions
-    Session --> Turns
-    Session --> Telemetry
+    Session -.->|when enabled| Turns
+    Session -.-> Telemetry
     Admin --> Personas
     Admin --> Sessions
     Admin --> Turns
@@ -63,6 +65,8 @@ The application is one asynchronous Python process. The boundaries are modules a
 Keeping the experimental `aws-sdk-bedrock-runtime` types inside the Nova adapter is deliberate. SDK and event-shape changes should not propagate into call, telephony, or persistence code.
 
 ## Call sequence
+
+This diagram shows the direct, active-persona flow with transcript persistence and telemetry enabled. The [public demo](#public-demo-call-entry) adds a keypad menu and reservation before the media stream opens. Its EC2 configuration disables transcript writes and custom CloudWatch publishing.
 
 ```mermaid
 sequenceDiagram
@@ -126,22 +130,35 @@ flowchart LR
 
 `DEMO_PERSONA_CHOICES` maps DTMF digits to persona IDs. Menu labels and the selected prompt, voice, and version are loaded from the existing persona repository. Application code contains no prompt branches. The selection callback places only an opaque reservation token in Twilio's `<Stream><Parameter>`; it does not expose the persona ID or prompt in the media URL.
 
-After validation, `CallSession` sends one interactive USER text turn containing `Hello` before opening caller audio. Nova therefore produces the first spoken response with the selected Nova voice. The turn is sent only to the initial stream generation, not continuation replacements; no Twilio TTS voice is used.
+After validation, `CallSession` sends one interactive USER text turn containing `Hello` before opening caller audio. Nova therefore produces the first spoken response with the selected Nova voice. Only the initial Nova stream receives this greeting request. Twilio voices the menu and rejection notices through `<Say>`.
 
-The signed `/voice` form supplies `From` and `CallSid`. Both are immediately transformed into domain-separated HMAC keys using the Twilio auth token, then discarded. Admission state retains only those keys, monotonic timestamps, an opaque token, persona ID/version, and expiry.
+The signed `/voice` form supplies `From` and `CallSid`. Both are immediately transformed into domain-separated HMAC keys using the Twilio auth token. Hourly attempt history, menu state, opaque reservations and active leases remain in process memory. The DynamoDB admission ledger stores both keyed hashes and the admission time to enforce per-caller and total limits across restarts. The ledger excludes caller phone numbers and raw call IDs.
 
 | Limit | Environment variable | Default | Behavior |
 | --- | --- | ---: | --- |
-| call duration | `DEMO_MAX_CALL_DURATION_SECONDS` | 300 | closes the session with `DEMO_TIME_LIMIT` after bounded cleanup |
+| total call duration | `DEMO_MAX_CALL_DURATION_SECONDS` | 180 | deadline starts at `/voice`, including menu and setup; closes with `DEMO_TIME_LIMIT` |
 | caller call starts | `DEMO_RATE_LIMIT_MAX_CALLS` | 3 | rolling per-caller limit |
 | caller window | `DEMO_RATE_LIMIT_WINDOW_SECONDS` | 3,600 | expires caller HMAC timestamps |
 | active and pending calls | `DEMO_GLOBAL_CONCURRENCY_LIMIT` | 2 | rejects before Nova starts |
-| call-start budget | `DEMO_BUDGET_MAX_CALLS` | 50 | rolling global start allowance |
-| budget window | `DEMO_BUDGET_WINDOW_SECONDS` | 86,400 | expires budget entries |
+| admission budget | `DEMO_BUDGET_MAX_CALLS` | 10 | durable rolling allowance charged before the menu; no refunds |
+| per-caller admissions | `DEMO_BUDGET_MAX_CALLS_PER_CALLER` | 3 | durable per-caller share of the rolling budget |
+| budget window | `DEMO_BUDGET_WINDOW_SECONDS` | 86,400 | expires ledger admissions logically, independently of DynamoDB TTL deletion |
 | reservation lifetime | `DEMO_RESERVATION_TTL_SECONDS` | 30 | recovers abandoned menu capacity |
+| menu selections | `DEMO_MENU_MAX_ATTEMPTS` | 3 | rejects further selections without opening Nova |
+| menu deadline | `DEMO_MENU_TIMEOUT_SECONDS` | 45 | original entry deadline, never reset by retries |
+| conversational inactivity | `DEMO_IDLE_TIMEOUT_SECONDS` | 45 | warns after no caller speech or ordinary assistant playback |
+| idle warning grace | `DEMO_IDLE_WARNING_SECONDS` | 15 | disconnects without renewed caller activity; warning playback does not restart the grace |
 | transcript content | `DEMO_PERSIST_TRANSCRIPTS` | false | keeps session metadata/turn counts but skips transcript rows |
 
 Pending reservations count against concurrency, so simultaneous selection callbacks cannot oversubscribe Nova. A claimed lease remains active until the media route's `finally` block releases it. The duration guard calls the same idempotent `CallSession.close()` path used by disconnect and shutdown.
+
+Admission budget operations use a conditional-update ledger in the sessions table keyed by `demo-budget#<environment>`. Concurrent updates retry within a bounded limit; storage failure rejects admission. Charges happen at initial `/voice`, so abandoned menus consume budget too. Existing calls within a process keep their original deadlines; a call replayed after process restart cannot spend its prior admission again to obtain a new deadline. Caller-rate counters and concurrency leases still require the single-task deployment invariant.
+
+Inactivity detection observes sustained input PCM energy and model interruptions rather than treating silence frames or echoed USER text as caller speech. Assistant playback and marks prevent ordinary responses from triggering a premature check-in. All audio frames still reach Nova; this is a call-lifecycle policy, not silence suppression or a replacement for the model's turn detector. Background noise can extend apparent activity, so the hard application deadline remains the outer cost bound.
+
+Each signed menu webhook has a ten-second processing deadline for admission and persona reads, measured from handler entry. A timeout invalidates the menu entry and returns a spoken rejection. This leaves time for network transit under the [Twilio voice webhook limit](https://www.twilio.com/docs/usage/webhooks/webhooks-connection-overrides). A claimed media slot is released even if setup fails or cleanup is cancelled.
+
+Menu responses request callbacks even for no input and clip the gather wait to the remaining menu allowance. The application rejects expired callbacks and claims, bounds async setup, and disconnects active media at the original deadline. Remote Twilio speech playback, network delivery, and bounded cleanup may finish later; no outbound Twilio call-control watchdog is used, so the deadline is not an exact billed-PSTN-duration guarantee.
 
 Twilio may emit `dtmf` events after the bidirectional stream starts. The parser validates the event shape, discards the pressed digit instead of retaining or logging it, and keeps the active voice session running.
 
@@ -240,6 +257,8 @@ Nova bidirectional streams have a bounded connection lifetime. The continuation 
 
 Twilio state, application session identity, resamplers, persistence ordering, and turn counters remain unchanged. Startup and handoff failures are normalized separately so the call can record a precise terminal cause.
 
+The default rotation interval is 420 seconds; normal three-minute demos therefore avoid an unnecessary replacement. Long non-demo calls retain bounded history and replay. Usage observations from retiring streams remain attributable to their generation even though stale audio/transcripts are suppressed. Per-stream cumulative high-water marks prevent duplicate observations from inflating token counts.
+
 ## Persona model
 
 Domain behavior is data, not application branching. A persona contains:
@@ -256,7 +275,7 @@ Domain behavior is data, not application branching. A persona contains:
 
 `config/personas.example.json` is a generic catalog consumed by `personas import`. The loader forbids unknown fields, blank values, empty catalogs, and duplicate IDs. Import compares each definition with the stored value, skips unchanged records, and supplies the current version when an update is required.
 
-Activation is a separate optimistic operation. At WebSocket creation the active persona is snapshotted into the call and persisted with its version. Mid-call edits cannot change active behavior or make the transcript/session record ambiguous.
+Activation is a separate optimistic operation. Direct calls use the active persona. Demo calls use the selected persona after verifying its reserved version. Each call snapshots the persona and persists its ID and version. Mid-call edits cannot change active behavior or make the transcript/session record ambiguous.
 
 ## Persistence model
 
@@ -270,15 +289,17 @@ Normal rows store the versioned persona fields. A reserved pointer row identifie
 
 Partition key: `session_id`. `CallSidIndex` supports lookup by Twilio call SID.
 
-Stored data includes Twilio call and stream identifiers, persona ID/version, model ID, lifecycle timestamps, status, bounded outcome/reason/error codes, turn counts, duration, and TTL. Phone numbers are not stored.
+Stored call data includes Twilio call and stream identifiers, persona ID/version, model ID, lifecycle timestamps, status, bounded outcome/reason/error codes, turn counts, duration, observed Nova input/output speech/text token counts, usage coverage status and stream counts, and TTL. Phone numbers are not stored. Usage status distinguishes missing/partial telemetry from observed usage, but never certifies final billing completeness.
 
 The terminal update is conditional on the session not already having an end timestamp. Competing cleanup paths therefore produce one durable terminal result.
+
+The reserved `demo-budget#<environment>` ledger row has no `call_sid`, so it does not enter `CallSidIndex`. Its TTL follows the rolling budget window rather than transcript retention. Conditional writes provide durable admission accounting across restarts without adding a provisioned database or new table. The configured admission limit is bounded to keep the ledger within DynamoDB's item-size limit.
 
 ### Transcript turns table
 
 Partition key: `session_id`; sort key: numeric `turn_number`.
 
-Only FINAL caller/agent turns are stored. One per-call coordinator assigns deterministic order. Stable upstream source-event IDs are used for deduplication when available. Querying the partition returns transcript order directly.
+When transcript persistence is enabled, only FINAL caller and agent turns are stored. One per-call coordinator assigns deterministic order. Stable upstream source-event IDs are used for deduplication when available. Querying the partition returns transcript order directly.
 
 All three tables use configurable names. Session and transcript data default to a seven-day TTL.
 
@@ -295,15 +316,15 @@ All three tables use configurable names. Session and transcript data default to 
 
 ### Credentials
 
-- AWS credentials come from the standard provider chain or a named local profile.
-- Twilio secrets are loaded from ignored environment configuration locally and Secrets Manager in the optional deployment.
+- Local runs use the AWS credential chain or a named profile. Deployed clients use the EC2 instance role or the Fargate task role.
+- The signing credentials come from an ignored environment file locally, an encrypted Parameter Store value on EC2 or Secrets Manager on Fargate.
 - The application does not accept raw AWS access keys as settings.
 - Errors are normalized before logging; external exception text is not treated as safe output.
 
 ### Sensitive data
 
 - Raw audio, complete prompts, transcript text, credentials, request headers, and phone numbers are excluded from default logs.
-- Public-demo caller and call identifiers become HMAC keys immediately and remain in memory only for their configured windows.
+- The admission ledger stores HMACs of caller and call identifiers with each admission timestamp. It expires through DynamoDB TTL. The separate hourly attempt history stays in memory.
 - Demo transcript-content persistence defaults off; session outcome, selected persona version, and aggregate turn counts remain observable.
 - The sanitizer recursively redacts sensitive key categories before local or CloudWatch output.
 - Twilio identifiers are hashed for log correlation.
@@ -313,7 +334,7 @@ All three tables use configurable names. Session and transcript data default to 
 
 ## Observability model
 
-Every local event is one JSON object with UTC timestamp, level, service, environment, event name, and bounded context. A sanitized copy may enter the CloudWatch queue.
+Every local event is one JSON object with UTC timestamp, level, service, environment, event name, and bounded context. Per-frame successful media events are DEBUG-only. Local runs can enqueue a sanitized copy for direct CloudWatch delivery. ECS sets `CLOUDWATCH_LOGS_ENABLED=false` and collects stdout with `aws_logs`, avoiding duplicate ingestion while leaving `CLOUDWATCH_ENABLED=true` for custom metrics.
 
 Namespace: `RealtimeVoiceAgent/VoiceAgent`.
 
@@ -358,12 +379,12 @@ Conceptual order:
 ```text
 mark closing
 → stop accepting media
-→ end Nova input
-→ stop/cancel sibling media tasks
+→ cancel idle guard and input writer
+→ close Nova with bounded output/usage drainage
+→ stop/cancel remaining sibling media tasks
 → enqueue one terminal persistence update
 → drain persistence within timeout
 → publish terminal metrics once
-→ close Nova transport
 → mark closed
 ```
 
@@ -371,18 +392,27 @@ Every wait is bounded. Timeout and secondary cleanup errors are retained as cont
 
 ## Deployment model
 
-The local topology is Uvicorn behind a TLS tunnel. The optional CDK stack retains the same single-service runtime and adds:
+### Public demo on EC2
+
+The [EC2 deployment](../ops/ec2/README.md) runs one ARM64 container under systemd. CloudFront terminates HTTPS and WSS and forwards requests through a VPC origin. The instance allows port 8000 only from the CloudFront service security group. The app verifies Twilio signatures against the public URLs.
+
+This deployment overrides the default concurrency limit of two and permits one reserved or active media session. It uses bounded local logs and DynamoDB session metadata. The worker reads its signing configuration at startup through the instance role. Restarting the worker interrupts any active conversation.
+
+### Local development and optional Fargate deployment
+
+For development, run Uvicorn behind a TLS tunnel. The optional CDK stack adds the following resources and settings.
 
 - VPC and Application Load Balancer
-- exactly one ECS/Fargate task using a non-root container user
+- exactly one ARM64 ECS/Fargate task (0.25 vCPU, 512 MiB) using a non-root container user
 - CloudFront public HTTPS/WSS endpoint
 - Secrets Manager integration for Twilio credentials
-- three DynamoDB tables with TTL and the call-SID index
-- least-privilege task permissions for Nova, table access, logs, and the fixed metric namespace
+- permissions for three separately bootstrapped DynamoDB tables with TTL and the call-SID index
+- least-privilege task permissions for Nova, table access, and the fixed metric namespace; the execution role collects stdout logs
+- Container Insights disabled; standard ECS service metrics remain available
 
-Demo admission is deliberately process-global, so the public-demo stack fixes desired and maximum deployment capacity at one task and disables task autoscaling. A deployment may briefly stop serving while replacing that task; this is safer than silently multiplying concurrency/budget limits. Horizontal scaling requires a shared atomic reservation/lease store first.
+Concurrency and the hourly attempt limit are process-local, so the public-demo stack fixes desired and maximum deployment capacity at one task and disables task autoscaling. A deployment may briefly stop serving while replacing that task; this is safer than silently multiplying concurrency limits. Horizontal scaling requires a shared atomic reservation/lease store first. The rolling admission budget already uses a shared durable ledger and does not reset on restart.
 
-The stack outputs public URLs and secret information needed for one inbound Twilio number. Infrastructure is optional; no runtime module depends on CDK. Twilio Usage Triggers, balance alerts, geographic permissions, and AWS Budgets remain external controls because application admission occurs after PSTN billing begins.
+The CDK stack outputs public URLs and the name of the Twilio secret. Credential values stay in Secrets Manager. Infrastructure is optional; no runtime module depends on CDK. Twilio Usage Triggers, balance alerts, geographic permissions, and AWS Budgets remain external controls because application admission occurs after PSTN billing begins.
 
 ## Design decisions and tradeoffs
 
@@ -417,5 +447,5 @@ Call and stream identifiers belong in sanitized logs, not metric dimensions. Fix
 - Temporary tunnel URLs require Twilio and environment reconfiguration because signature validation uses exact URLs.
 - CloudWatch alarm thresholds are initial operational signals, not universal service-level objectives.
 - The system minimizes sensitive data but is not a compliance certification or a substitute for a deployment-specific threat model.
-- In-process admission counters reset on restart and require the single-task deployment invariant.
+- In-process hourly counters and leases reset on restart and require one worker. The daily per-caller and total limits survive restarts and fail closed when DynamoDB is unavailable.
 - Application limits cannot prevent the initial Twilio inbound-call charge; provider-level spend controls are still required.

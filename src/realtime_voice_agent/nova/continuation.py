@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from realtime_voice_agent.nova.events import (
     ContinuationFailed,
@@ -13,6 +13,8 @@ from realtime_voice_agent.nova.events import (
     ContinuationSucceeded,
     NovaServerEvent,
     NovaSessionState,
+    UsageEvent,
+    UsageUnavailable,
 )
 from realtime_voice_agent.nova.transport import NovaSonicTransport
 from realtime_voice_agent.transcript import ConversationHistoryTurn, FinalTranscript
@@ -65,6 +67,8 @@ class ContinuingNovaSonicTransport:
         self._generation = 0
         self._audio_started = False
         self._closed = False
+        self._readers_drained = False
+        self._drain_warning: UsageUnavailable | None = None
         self._rotation_failed = False
         self._suppressed_generation: int | None = None
         self._history: deque[ConversationHistoryTurn] = deque()
@@ -106,7 +110,7 @@ class ContinuingNovaSonicTransport:
         )
 
     async def send_text(self, text: str) -> None:
-        """Route one initial interactive text turn to the first generation."""
+        """Route an interactive text turn to the currently active stream."""
         async with self._route_lock:
             await self._active.send_text(text)
 
@@ -123,16 +127,19 @@ class ContinuingNovaSonicTransport:
             await self._active.send_audio(pcm16le_16khz)
 
     async def events(self) -> AsyncIterator[NovaServerEvent]:
-        """Yield only events owned by the current generation."""
-        while True:
+        """Yield current conversational output and usage from every generation."""
+        while not (self._readers_drained and self._events.empty()):
             item = await self._events.get()
             if item is None:
-                return
+                break
             if isinstance(item, _ReaderFailure):
                 if item.generation == self._generation and not self._closed:
                     raise item.error
                 continue
             yield item
+        if self._drain_warning is not None:
+            warning, self._drain_warning = self._drain_warning, None
+            yield warning
 
     async def finish_input(self) -> None:
         """Finish only the currently active input content block."""
@@ -165,12 +172,13 @@ class ContinuingNovaSonicTransport:
             if rotation_task is not None and rotation_task is not asyncio.current_task():
                 await asyncio.gather(rotation_task, return_exceptions=True)
             reader_tasks = tuple(self._reader_tasks)
-            for task in reader_tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*reader_tasks, return_exceptions=True)
+            await self._drain_readers(reader_tasks)
             self._reader_tasks.difference_update(reader_tasks)
-            self._put_terminal_event()
+            # Wake a waiting consumer. A backlog can drain later without close
+            # blocking on queue capacity or evicting any observed usage.
+            self._readers_drained = True
+            if self._events.empty():
+                self._events.put_nowait(None)
 
             error = next((result for result in results if isinstance(result, Exception)), None)
             if error is not None:
@@ -217,6 +225,7 @@ class ContinuingNovaSonicTransport:
             self._pending = replacement
             try:
                 await replacement.start(system_prompt=system_prompt, history=history)
+                replacement_reader = self._start_reader(replacement, generation=next_generation)
                 if self._audio_started:
                     await replacement.start_audio_input()
             except Exception:
@@ -241,11 +250,14 @@ class ContinuingNovaSonicTransport:
                     buffered_audio = b"".join(self._rolling_audio)
                     if buffered_audio:
                         await replacement.send_audio(buffered_audio)
+                    # A pending reader may have received EOF during startup or replay.
+                    # Do not retire a working stream unless its successor is still live.
+                    if replacement_reader.done():
+                        raise RuntimeError("Replacement Nova reader ended before handoff")
                     self._retiring = old_transport
                     self._active = replacement
                     self._pending = None
                     self._generation = next_generation
-                    self._start_reader(replacement, generation=next_generation)
                     self._suppressed_generation = None
             except Exception:
                 handoff_failed = True
@@ -278,13 +290,16 @@ class ContinuingNovaSonicTransport:
                 )
             )
 
-    def _start_reader(self, transport: NovaSonicTransport, *, generation: int) -> None:
+    def _start_reader(
+        self, transport: NovaSonicTransport, *, generation: int
+    ) -> asyncio.Task[None]:
         task = asyncio.create_task(
             self._read_generation(transport, generation=generation),
             name=f"nova-generation-{generation}-reader",
         )
         self._reader_tasks.add(task)
         task.add_done_callback(self._reader_tasks.discard)
+        return task
 
     async def _read_generation(
         self,
@@ -294,6 +309,9 @@ class ContinuingNovaSonicTransport:
     ) -> None:
         try:
             async for event in transport.events():
+                if isinstance(event, (UsageEvent, UsageUnavailable)):
+                    await self._events.put(replace(event, generation=generation))
+                    continue
                 if self._closed or generation != self._generation:
                     continue
                 if generation == self._suppressed_generation:
@@ -304,6 +322,7 @@ class ContinuingNovaSonicTransport:
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            await self._events.put(UsageUnavailable(generation=generation))
             if not self._closed and generation != self._suppressed_generation:
                 await self._events.put(_ReaderFailure(generation=generation, error=error))
         else:
@@ -347,15 +366,15 @@ class ContinuingNovaSonicTransport:
             removed = self._rolling_audio.popleft()
             self._rolling_audio_bytes -= len(removed)
 
-    def _put_terminal_event(self) -> None:
-        try:
-            self._events.put_nowait(None)
-        except asyncio.QueueFull:
-            try:
-                self._events.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-            self._events.put_nowait(None)
+    async def _drain_readers(self, tasks: tuple[asyncio.Task[None], ...]) -> None:
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=1.0)
+        if pending:
+            self._drain_warning = UsageUnavailable(generation=self._generation)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _bounded_turn(turn: ConversationHistoryTurn) -> ConversationHistoryTurn:

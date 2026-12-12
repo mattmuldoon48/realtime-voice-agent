@@ -1,0 +1,45 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Public HTTPS and WSS on CloudFront with private VPC delivery
+Parameters:
+  InstanceId:
+    Type: AWS::EC2::Instance::Id
+  PrivateDns:
+    Type: String
+Resources:
+  Origin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: realtime-voice-agent-demo
+        Arn: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}'
+        HTTPPort: 8000
+        HTTPSPort: 443
+        OriginProtocolPolicy: http-only
+        OriginSSLProtocols: [TLSv1.2]
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: Realtime voice demo - private EC2 origin
+        Enabled: true
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        HttpVersion: http2
+        ViewerCertificate: {CloudFrontDefaultCertificate: true}
+        Origins:
+          - Id: voice
+            DomainName: !Ref PrivateDns
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt Origin.Id
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 10
+        DefaultCacheBehavior:
+          TargetOriginId: voice
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          Compress: false
+Outputs:
+  Domain: {Value: !GetAtt Distribution.DomainName}

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Final, Literal, Protocol, cast
 
 import boto3  # type: ignore[import-untyped]
-from pydantic import PositiveFloat, PositiveInt, field_validator
+from pydantic import Field, PositiveFloat, PositiveInt, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 NOVA_MODEL_ID: Final[Literal["amazon.nova-2-sonic-v1:0"]] = "amazon.nova-2-sonic-v1:0"
@@ -48,7 +48,7 @@ class NovaRuntimeConfig:
     channels: Literal[1]
     sample_width_bytes: Literal[2]
     chunk_frames: int
-    session_rotation_seconds: float = 240.0
+    session_rotation_seconds: float = 420.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +90,11 @@ class DemoRuntimeConfig:
     budget_window_seconds: float
     reservation_ttl_seconds: float
     persist_transcripts: bool
+    idle_timeout_seconds: float = 45.0
+    idle_warning_seconds: float = 15.0
+    menu_max_attempts: int = 3
+    menu_timeout_seconds: float = 45.0
+    budget_max_calls_per_caller: int = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +143,7 @@ class ObservabilityRuntimeConfig:
     flush_interval_seconds: float
     max_attempts: int
     cleanup_timeout_seconds: float
+    logs_enabled: bool = True
 
 
 class AppSettings(BaseSettings):
@@ -161,7 +167,7 @@ class AppSettings(BaseSettings):
     nova_channels: Literal[1] = NOVA_CHANNELS
     nova_sample_width_bytes: Literal[2] = NOVA_SAMPLE_WIDTH_BYTES
     nova_audio_chunk_frames: PositiveInt = 512
-    nova_session_rotation_seconds: PositiveFloat = 240.0
+    nova_session_rotation_seconds: PositiveFloat = 420.0
     twilio_account_sid: str | None = None
     twilio_auth_token: str | None = None
     twilio_validate_signatures: bool = True
@@ -171,14 +177,19 @@ class AppSettings(BaseSettings):
     demo_persona_choices: str = (
         "1:care-coordinator,2:financial-services-assistant,3:travel-concierge,4:history-guide"
     )
-    demo_max_call_duration_seconds: PositiveFloat = 300.0
+    demo_max_call_duration_seconds: PositiveFloat = 180.0
     demo_rate_limit_max_calls: PositiveInt = 3
     demo_rate_limit_window_seconds: PositiveFloat = 3_600.0
     demo_global_concurrency_limit: PositiveInt = 2
-    demo_budget_max_calls: PositiveInt = 50
-    demo_budget_window_seconds: PositiveFloat = 86_400.0
+    demo_budget_max_calls: int = Field(default=10, gt=0, le=1_000)
+    demo_budget_max_calls_per_caller: int = Field(default=3, gt=0, le=1_000)
+    demo_budget_window_seconds: float = Field(default=86_400.0, gt=0, le=604_800)
     demo_reservation_ttl_seconds: PositiveFloat = 30.0
     demo_persist_transcripts: bool = False
+    demo_idle_timeout_seconds: float = Field(default=45.0, gt=0, le=300)
+    demo_idle_warning_seconds: float = Field(default=15.0, gt=0, le=60)
+    demo_menu_max_attempts: int = Field(default=3, gt=0, le=3)
+    demo_menu_timeout_seconds: float = Field(default=45.0, gt=0, le=45)
     malformed_media_frame_limit: PositiveInt = 3
     twilio_audio_queue_max_frames: PositiveInt = 100
     twilio_outbound_queue_max_frames: PositiveInt = 200
@@ -193,6 +204,7 @@ class AppSettings(BaseSettings):
     persistence_retry_base_delay_seconds: PositiveFloat = 0.1
     readiness_timeout_seconds: PositiveFloat = 5.0
     cloudwatch_enabled: bool = False
+    cloudwatch_logs_enabled: bool = True
     cloudwatch_log_group: str = "/realtime-voice-agent/application"
     cloudwatch_log_stream: str = "local"
     cloudwatch_metric_namespace: Literal["RealtimeVoiceAgent/VoiceAgent"] = (
@@ -303,7 +315,6 @@ class AppSettings(BaseSettings):
     @field_validator(
         "demo_rate_limit_max_calls",
         "demo_global_concurrency_limit",
-        "demo_budget_max_calls",
     )
     @classmethod
     def demo_counts_are_bounded(cls, value: int) -> int:
@@ -411,9 +422,14 @@ class AppSettings(BaseSettings):
             rate_limit_window_seconds=self.demo_rate_limit_window_seconds,
             global_concurrency_limit=self.demo_global_concurrency_limit,
             budget_max_calls=self.demo_budget_max_calls,
+            budget_max_calls_per_caller=self.demo_budget_max_calls_per_caller,
             budget_window_seconds=self.demo_budget_window_seconds,
             reservation_ttl_seconds=self.demo_reservation_ttl_seconds,
             persist_transcripts=self.demo_persist_transcripts,
+            idle_timeout_seconds=self.demo_idle_timeout_seconds,
+            idle_warning_seconds=self.demo_idle_warning_seconds,
+            menu_max_attempts=self.demo_menu_max_attempts,
+            menu_timeout_seconds=self.demo_menu_timeout_seconds,
         )
 
     def to_persistence_runtime_config(
@@ -459,6 +475,7 @@ class AppSettings(BaseSettings):
         nova = self.to_runtime_config(session_factory=session_factory)
         return ObservabilityRuntimeConfig(
             enabled=self.cloudwatch_enabled,
+            logs_enabled=self.cloudwatch_logs_enabled,
             region=nova.region,
             profile=nova.profile,
             environment=self.app_env,

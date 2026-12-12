@@ -1,4 +1,4 @@
-"""In-process public-demo admission, rate, capacity, and budget controls."""
+"""Single-task demo capacity and deadlines backed by durable rolling admissions."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from realtime_voice_agent.config import DemoRuntimeConfig
+from realtime_voice_agent.persistence.demo_budget import BudgetAvailability, DemoBudgetStore
 
 type Clock = Callable[[], float]
 type TokenFactory = Callable[[], str]
@@ -38,11 +39,23 @@ class DemoReservation:
 
 @dataclass(frozen=True, slots=True)
 class DemoCallLease:
-    """One claimed global demo slot released when the media session closes."""
+    """One global slot, with the deadline inherited from the original /voice entry."""
 
     token: str
     persona_id: str
     persona_version: int
+    deadline: float
+
+
+@dataclass(slots=True)
+class _Entry:
+    caller_key: str
+    deadline: float
+    menu_deadline: float
+    forget_at: float
+    attempts: int = 0
+    failed: bool = False
+    reservation: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,26 +64,31 @@ class _PendingReservation:
     persona_id: str
     persona_version: int
     expires_at: float
+    deadline: float
 
 
 class DemoAdmissionController:
-    """Serialize bounded admission state for the single-process demo runtime."""
+    """Serialize local capacity while charging the shared ledger without refunds.
+
+    Menus and active leases intentionally remain local: deployment must retain one
+    process/task. Previously charged calls cannot reopen after a process restart.
+    """
 
     def __init__(
         self,
         config: DemoRuntimeConfig,
         *,
+        budget_store: DemoBudgetStore,
         clock: Clock | None = None,
         token_factory: TokenFactory | None = None,
     ) -> None:
         self._config = config
+        self._budget = budget_store
         self._clock = clock or time.monotonic
         self._token_factory = token_factory or (lambda: secrets.token_urlsafe(24))
         self._lock = asyncio.Lock()
         self._caller_attempts: dict[str, deque[float]] = {}
-        self._budget_starts: deque[float] = deque()
-        self._menu_entries: dict[str, float] = {}
-        self._call_reservations: dict[str, str] = {}
+        self._entries: dict[str, _Entry] = {}
         self._pending: dict[str, _PendingReservation] = {}
         self._active: dict[str, DemoCallLease] = {}
 
@@ -80,21 +98,112 @@ class DemoAdmissionController:
         caller_key: str,
         call_key: str,
     ) -> DemoRejectionReason | None:
-        """Rate-limit one signed inbound call and authorize its menu callback."""
+        """Charge the original entry once, preserving deadlines on webhook retries."""
+        entered_at = self._clock()
         async with self._lock:
             now = self._clock()
             self._cleanup(now)
-            if call_key in self._menu_entries or call_key in self._call_reservations:
-                return None
+            existing = self._entries.get(call_key)
+            if existing is not None:
+                if existing.caller_key == caller_key and self.menu_remaining(call_key) > 0:
+                    return None
+                return DemoRejectionReason.INVALID_ENTRY
             attempts = self._caller_attempts.setdefault(caller_key, deque())
             if len(attempts) >= self._config.rate_limit_max_calls:
                 return DemoRejectionReason.RATE_LIMIT
             attempts.append(now)
-            rejection = self._availability_rejection()
-            if rejection is not None:
-                return rejection
-            self._menu_entries[call_key] = now + self._config.reservation_ttl_seconds
+            if self._at_capacity():
+                return DemoRejectionReason.CAPACITY
+            entry = _Entry(
+                caller_key=caller_key,
+                deadline=entered_at + self._config.max_call_duration_seconds,
+                menu_deadline=entered_at
+                + min(self._config.menu_timeout_seconds, self._config.max_call_duration_seconds),
+                forget_at=entered_at
+                + max(self._config.budget_window_seconds, self._config.max_call_duration_seconds),
+            )
+            self._entries[call_key] = entry
+            try:
+                remaining = entry.menu_deadline - now
+                if remaining <= 0:
+                    entry.failed = True
+                    return DemoRejectionReason.INVALID_ENTRY
+                async with asyncio.timeout(remaining):
+                    availability = await asyncio.to_thread(
+                        self._budget.check, call_key, caller_key=caller_key
+                    )
+                    if availability is BudgetAvailability.ADMITTED:
+                        entry.failed = True
+                        return DemoRejectionReason.INVALID_ENTRY
+                    if availability in (BudgetAvailability.FULL, BudgetAvailability.CALLER_FULL):
+                        # No admission took place, so a later attempt may retry.
+                        self._entries.pop(call_key)
+                        if availability is BudgetAvailability.CALLER_FULL:
+                            return DemoRejectionReason.RATE_LIMIT
+                        return DemoRejectionReason.BUDGET
+                    admitted = await asyncio.to_thread(
+                        self._budget.admit, call_key, caller_key=caller_key
+                    )
+                if not admitted:
+                    self._entries.pop(call_key)
+                    return DemoRejectionReason.BUDGET
+            except asyncio.CancelledError:
+                # A thread already writing to DynamoDB can finish after cancellation.
+                entry.failed = True
+                raise
+            except Exception:
+                # Includes uncertain writes/timeouts: never authorize from a fallback.
+                entry.failed = True
+                return DemoRejectionReason.BUDGET
+            if self.menu_remaining(call_key) <= 0:
+                entry.failed = True
+                return DemoRejectionReason.INVALID_ENTRY
             return None
+
+    def menu_remaining(self, call_key: str) -> float:
+        """Read remaining menu time without changing admission or retry counts."""
+        entry = self._entries.get(call_key)
+        if entry is None or entry.failed or entry.reservation is not None:
+            return 0.0
+        return max(0.0, entry.menu_deadline - self._clock())
+
+    def selection_allowed(self, call_key: str, *, valid: bool) -> bool:
+        """Authorize callbacks before any persona access; consume invalid attempts."""
+        entry = self._entries.get(call_key)
+        if entry is None or entry.failed:
+            return False
+        if entry.reservation is not None:
+            pending = self._pending.get(entry.reservation)
+            return valid and pending is not None and pending.expires_at > self._clock()
+        if self.menu_remaining(call_key) <= 0:
+            entry.failed = True
+            return False
+        if not valid:
+            entry.attempts += 1
+            if entry.attempts >= self._config.menu_max_attempts:
+                entry.failed = True
+                return False
+        return True
+
+    def reject_entry(self, call_key: str) -> None:
+        """Permanently invalidate a failed menu/setup within the replay window."""
+        entry = self._entries.get(call_key)
+        if entry is not None:
+            entry.failed = True
+            if entry.reservation is not None:
+                self._pending.pop(entry.reservation, None)
+
+    def selection_remaining(self, call_key: str) -> float:
+        entry = self._entries.get(call_key)
+        if entry is None or entry.failed:
+            return 0.0
+        if entry.reservation is None:
+            return self.menu_remaining(call_key)
+        pending = self._pending.get(entry.reservation)
+        return max(0.0, pending.expires_at - self._clock()) if pending is not None else 0.0
+
+    def remaining_duration(self, lease: DemoCallLease) -> float:
+        return max(0.0, lease.deadline - self._clock())
 
     async def reserve(
         self,
@@ -103,102 +212,79 @@ class DemoAdmissionController:
         persona_id: str,
         persona_version: int,
     ) -> DemoReservation | DemoRejectionReason:
-        """Reserve capacity and budget exactly once for a validated menu selection."""
+        """Reserve local capacity for an already charged, authorized selection."""
         async with self._lock:
             now = self._clock()
             self._cleanup(now)
-            existing_token = self._call_reservations.get(call_key)
-            if existing_token is not None:
-                existing = self._pending.get(existing_token)
+            entry = self._entries.get(call_key)
+            if entry is None or entry.failed:
+                return DemoRejectionReason.INVALID_ENTRY
+            if entry.reservation is not None:
+                existing = self._pending.get(entry.reservation)
                 if (
                     existing is not None
                     and existing.persona_id == persona_id
                     and existing.persona_version == persona_version
                 ):
-                    return DemoReservation(
-                        token=existing_token,
-                        persona_id=persona_id,
-                        persona_version=persona_version,
-                    )
+                    return DemoReservation(entry.reservation, persona_id, persona_version)
                 return DemoRejectionReason.INVALID_ENTRY
-            if call_key not in self._menu_entries:
+            if self.menu_remaining(call_key) <= 0:
+                entry.failed = True
                 return DemoRejectionReason.INVALID_ENTRY
-            rejection = self._availability_rejection()
-            if rejection is not None:
-                self._menu_entries.pop(call_key, None)
-                return rejection
+            if self._at_capacity():
+                entry.failed = True
+                return DemoRejectionReason.CAPACITY
             token = self._new_unique_token()
             self._pending[token] = _PendingReservation(
                 call_key=call_key,
                 persona_id=persona_id,
                 persona_version=persona_version,
-                expires_at=now + self._config.reservation_ttl_seconds,
+                expires_at=min(now + self._config.reservation_ttl_seconds, entry.deadline),
+                deadline=entry.deadline,
             )
-            self._call_reservations[call_key] = token
-            self._menu_entries.pop(call_key, None)
-            self._budget_starts.append(now)
-            return DemoReservation(
-                token=token,
-                persona_id=persona_id,
-                persona_version=persona_version,
-            )
+            entry.reservation = token
+            return DemoReservation(token, persona_id, persona_version)
 
-    async def claim(self, token: str) -> DemoCallLease | None:
-        """Convert one unexpired reservation into an active call lease."""
+    async def claim(self, token: str, *, call_key: str) -> DemoCallLease | None:
+        """Bind a one-shot media lease to the exact admitted HMAC call identifier."""
         async with self._lock:
-            now = self._clock()
-            self._cleanup(now)
-            pending = self._pending.pop(token, None)
-            if pending is None:
+            self._cleanup(self._clock())
+            pending = self._pending.get(token)
+            if pending is None or pending.call_key != call_key:
                 return None
-            self._call_reservations.pop(pending.call_key, None)
+            self._pending.pop(token)
+            self._entries[pending.call_key].failed = True
             lease = DemoCallLease(
                 token=token,
                 persona_id=pending.persona_id,
                 persona_version=pending.persona_version,
+                deadline=pending.deadline,
             )
             self._active[token] = lease
             return lease
 
     async def release(self, lease: DemoCallLease) -> None:
-        """Release one active slot idempotently."""
+        """Release capacity, never refund a charged admission."""
         async with self._lock:
             self._active.pop(lease.token, None)
 
-    def _availability_rejection(self) -> DemoRejectionReason | None:
-        if len(self._pending) + len(self._active) >= self._config.global_concurrency_limit:
-            return DemoRejectionReason.CAPACITY
-        if len(self._budget_starts) >= self._config.budget_max_calls:
-            return DemoRejectionReason.BUDGET
-        return None
+    def _at_capacity(self) -> bool:
+        return len(self._pending) + len(self._active) >= self._config.global_concurrency_limit
 
     def _cleanup(self, now: float) -> None:
         rate_cutoff = now - self._config.rate_limit_window_seconds
-        empty_callers: list[str] = []
-        for caller_key, attempts in self._caller_attempts.items():
+        for caller_key, attempts in tuple(self._caller_attempts.items()):
             while attempts and attempts[0] <= rate_cutoff:
                 attempts.popleft()
             if not attempts:
-                empty_callers.append(caller_key)
-        for caller_key in empty_callers:
-            self._caller_attempts.pop(caller_key, None)
-
-        budget_cutoff = now - self._config.budget_window_seconds
-        while self._budget_starts and self._budget_starts[0] <= budget_cutoff:
-            self._budget_starts.popleft()
-
-        expired_entries = [
-            call_key for call_key, expires_at in self._menu_entries.items() if expires_at <= now
-        ]
-        for call_key in expired_entries:
-            self._menu_entries.pop(call_key, None)
-
-        expired_tokens = [
-            token for token, reservation in self._pending.items() if reservation.expires_at <= now
-        ]
-        for token in expired_tokens:
-            reservation = self._pending.pop(token)
-            self._call_reservations.pop(reservation.call_key, None)
+                self._caller_attempts.pop(caller_key)
+        for token, reservation in tuple(self._pending.items()):
+            if reservation.expires_at <= now:
+                self._pending.pop(token)
+                self._entries[reservation.call_key].failed = True
+        for call_key, entry in tuple(self._entries.items()):
+            if entry.forget_at <= now:
+                self._entries.pop(call_key)
 
     def _new_unique_token(self) -> str:
         for _ in range(3):
@@ -209,7 +295,7 @@ class DemoAdmissionController:
 
 
 def keyed_demo_identifier(*, value: str | None, secret: str, domain: str) -> str:
-    """Create an in-memory correlation key without retaining a caller identifier."""
+    """Create a keyed correlation identifier without retaining a caller identifier."""
     normalized = value.strip() if value and value.strip() else "anonymous"
     message = f"{domain}:{normalized}".encode()
     return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()

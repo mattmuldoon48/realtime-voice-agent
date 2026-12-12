@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
-from smithy_aws_core.identity import ContainerCredentialsResolver
+from smithy_aws_core.identity import ContainerCredentialsResolver, IdentityChain
+from smithy_http import Fields
+from smithy_http.aio import HTTPResponse
 
-from realtime_voice_agent.config import NovaRuntimeConfig
+from realtime_voice_agent.config import ConfigurationError, NovaRuntimeConfig
 from realtime_voice_agent.nova.aws_transport import (
     AwsNovaSonicTransport,
     _create_credentials_resolver,
 )
 from realtime_voice_agent.nova.events import (
     CompletionEnded,
-    NovaProtocolError,
     NovaSessionState,
     OutputAudio,
 )
@@ -48,6 +51,77 @@ async def test_ecs_task_role_credentials_do_not_depend_on_unregistered_chain_plu
     assert isinstance(resolver, ContainerCredentialsResolver)
 
 
+@pytest.fixture
+def no_container_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", raising=False)
+    monkeypatch.delenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_container_role")
+async def test_ec2_role_uses_imdsv2_token_for_both_metadata_requests(
+    config: NovaRuntimeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NOVA_USE_EC2_ROLE", "true")
+    monkeypatch.delenv("AWS_EC2_METADATA_DISABLED", raising=False)
+    client = AsyncMock()
+    client.send.side_effect = [
+        HTTPResponse(status=200, fields=Fields(), body=body)
+        for body in (
+            b"example-metadata-token",
+            b"demo-role",
+            b'{"AccessKeyId":"example","SecretAccessKey":"example","Token":"session"}',
+        )
+    ]
+
+    resolver = await _create_credentials_resolver(config, client)
+    identity = await resolver.get_identity(properties={})
+
+    assert identity.session_token is not None
+    requests = [
+        call.args[0] if call.args else call.kwargs["request"]
+        for call in client.send.await_args_list
+    ]
+    role_path = "/latest/meta-data/iam/security-credentials"
+    assert [(r.method, r.destination.path) for r in requests] == [
+        ("PUT", "/latest/api/token"),
+        ("GET", role_path),
+        ("GET", f"{role_path}/demo-role"),
+    ]
+    for request in requests[1:]:
+        assert request.fields["x-aws-ec2-metadata-token"].values == ["example-metadata-token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_container_role")
+async def test_ec2_role_respects_metadata_disable_flag(
+    config: NovaRuntimeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NOVA_USE_EC2_ROLE", "true")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "True")
+    with pytest.raises(ConfigurationError, match="requires EC2 instance metadata"):
+        await _create_credentials_resolver(config, AsyncMock())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_container_role")
+async def test_local_profile_uses_standard_chain_without_ec2_opt_in(
+    config: NovaRuntimeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("NOVA_USE_EC2_ROLE", raising=False)
+    create_chain = AsyncMock()
+    monkeypatch.setattr(IdentityChain, "create", create_chain)
+
+    resolver = await _create_credentials_resolver(config, AsyncMock())
+
+    assert resolver is create_chain.return_value
+    assert create_chain.await_args is not None
+    assert create_chain.await_args.kwargs["profile_name"] == config.profile
+
+
 @pytest.mark.asyncio
 async def test_close_before_start_is_idempotent(config: NovaRuntimeConfig) -> None:
     transport = AwsNovaSonicTransport(config)
@@ -59,7 +133,7 @@ async def test_close_before_start_is_idempotent(config: NovaRuntimeConfig) -> No
 
 
 @pytest.mark.asyncio
-async def test_interactive_text_must_precede_audio_input(
+async def test_interactive_text_and_audio_can_share_an_active_voice_session(
     config: NovaRuntimeConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -78,9 +152,17 @@ async def test_interactive_text_must_precede_audio_input(
     assert b'"role":"USER"' in sent[0]
     assert b'"content":"Hello"' in sent[1]
 
-    transport._audio_started = True
-    with pytest.raises(NovaProtocolError, match="must precede audio input"):
-        await transport.send_text("Hello again")
+    await transport.start_audio_input()
+    await transport.send_text("Are you still there?")
+    await transport.send_audio(b"\x01\x00" * 160)
+    await transport.finish_input()
+
+    events = [json.loads(payload)["event"] for payload in sent]
+    audio_start = events[3]["contentStart"]
+    assert events[4]["contentStart"]["interactive"] is True
+    assert events[5]["textInput"]["content"] == "Are you still there?"
+    assert events[7]["audioInput"]["contentName"] == audio_start["contentName"]
+    assert events[8]["contentEnd"]["contentName"] == audio_start["contentName"]
 
 
 @pytest.mark.asyncio

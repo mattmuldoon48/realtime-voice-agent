@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import replace
 
 import pytest
@@ -12,6 +14,11 @@ from realtime_voice_agent.demo import (
     DemoRejectionReason,
     DemoReservation,
     keyed_demo_identifier,
+)
+from realtime_voice_agent.persistence.demo_budget import (
+    BudgetAvailability,
+    DemoBudgetError,
+    InMemoryDemoBudgetStore,
 )
 
 
@@ -45,7 +52,9 @@ def _config(**overrides: object) -> DemoRuntimeConfig:
 @pytest.mark.asyncio
 async def test_per_caller_rate_limit_uses_a_rolling_window() -> None:
     clock = FakeClock()
-    controller = DemoAdmissionController(_config(), clock=clock)
+    controller = DemoAdmissionController(
+        _config(), clock=clock, budget_store=InMemoryDemoBudgetStore(_config(), clock=clock)
+    )
 
     assert await controller.admit_entry(caller_key="caller", call_key="call-1") is None
     assert await controller.admit_entry(caller_key="caller", call_key="call-2") is None
@@ -64,6 +73,7 @@ async def test_pending_reservation_enforces_capacity_and_expires() -> None:
     clock = FakeClock()
     controller = DemoAdmissionController(
         _config(global_concurrency_limit=1),
+        budget_store=InMemoryDemoBudgetStore(_config(), clock=clock),
         clock=clock,
         token_factory=lambda: "reservation-1",
     )
@@ -90,6 +100,9 @@ async def test_active_lease_releases_capacity_but_not_rolling_budget() -> None:
     tokens = iter(("reservation-1", "reservation-2"))
     controller = DemoAdmissionController(
         _config(global_concurrency_limit=1, budget_max_calls=1, budget_window_seconds=30.0),
+        budget_store=InMemoryDemoBudgetStore(
+            _config(budget_max_calls=1, budget_window_seconds=30.0), clock=clock
+        ),
         clock=clock,
         token_factory=lambda: next(tokens),
     )
@@ -100,7 +113,7 @@ async def test_active_lease_releases_capacity_but_not_rolling_budget() -> None:
         persona_version=1,
     )
     assert isinstance(reservation, DemoReservation)
-    lease = await controller.claim(reservation.token)
+    lease = await controller.claim(reservation.token, call_key="call-1")
     assert lease is not None
     await controller.release(lease)
 
@@ -116,7 +129,11 @@ async def test_active_lease_releases_capacity_but_not_rolling_budget() -> None:
 
 @pytest.mark.asyncio
 async def test_reservation_is_authorized_idempotent_and_single_use() -> None:
-    controller = DemoAdmissionController(_config(), token_factory=lambda: "reservation")
+    controller = DemoAdmissionController(
+        _config(),
+        token_factory=lambda: "reservation",
+        budget_store=InMemoryDemoBudgetStore(_config()),
+    )
     assert (
         await controller.reserve(
             call_key="unknown-call",
@@ -140,13 +157,18 @@ async def test_reservation_is_authorized_idempotent_and_single_use() -> None:
 
     assert isinstance(first, DemoReservation)
     assert second == first
-    lease = await controller.claim(first.token)
+    assert await controller.claim(first.token, call_key="another-call") is None
+    lease = await controller.claim(first.token, call_key="call")
     assert lease is not None
     assert lease.persona_id == "history-guide"
     assert lease.persona_version == 4
-    assert await controller.claim(first.token) is None
+    assert await controller.claim(first.token, call_key="call") is None
     await controller.release(lease)
     await controller.release(lease)
+    assert (
+        await controller.admit_entry(caller_key="caller", call_key="call")
+        is DemoRejectionReason.INVALID_ENTRY
+    )
 
 
 def test_caller_keys_are_keyed_domain_separated_and_do_not_retain_phone_number() -> None:
@@ -168,3 +190,152 @@ def test_caller_keys_are_keyed_domain_separated_and_do_not_retain_phone_number()
         secret="safe-test-secret",
         domain="call",
     )
+
+
+@pytest.mark.asyncio
+async def test_shared_budget_survives_controller_restart_and_rejects_replay() -> None:
+    config = _config(budget_max_calls=1)
+    ledger = InMemoryDemoBudgetStore(config)
+    first = DemoAdmissionController(config, budget_store=ledger)
+    assert await first.admit_entry(caller_key="caller", call_key="original") is None
+    restarted = DemoAdmissionController(config, budget_store=ledger)
+    assert (
+        await restarted.admit_entry(caller_key="other", call_key="new")
+        is DemoRejectionReason.BUDGET
+    )
+    assert (
+        await restarted.admit_entry(caller_key="caller", call_key="original")
+        is DemoRejectionReason.INVALID_ENTRY
+    )
+
+
+@pytest.mark.asyncio
+async def test_ledger_errors_fail_closed_and_run_off_event_loop() -> None:
+    loop_thread = threading.get_ident()
+
+    class FailedLedger:
+        def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
+            assert threading.get_ident() != loop_thread
+            raise DemoBudgetError("unavailable")
+
+        def admit(self, call_key: str, *, caller_key: str) -> bool:
+            pytest.fail("Failed read must not authorize admission")
+
+    controller = DemoAdmissionController(_config(), budget_store=FailedLedger())
+    assert (
+        await controller.admit_entry(caller_key="caller", call_key="call")
+        is DemoRejectionReason.BUDGET
+    )
+    assert not controller.selection_allowed("call", valid=True)
+    assert (
+        await controller.reserve(call_key="call", persona_id="history-guide", persona_version=1)
+        is DemoRejectionReason.INVALID_ENTRY
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_only_checks_do_not_consume_budget() -> None:
+    ledger = InMemoryDemoBudgetStore(_config(budget_max_calls=1))
+    for _ in range(5):
+        assert (
+            await asyncio.to_thread(ledger.check, "call", caller_key="caller")
+            is BudgetAvailability.AVAILABLE
+        )
+    assert await asyncio.to_thread(ledger.admit, "call", caller_key="caller")
+    assert await asyncio.to_thread(ledger.admit, "call", caller_key="caller")
+    assert (
+        await asyncio.to_thread(ledger.check, "other", caller_key="caller")
+        is BudgetAvailability.FULL
+    )
+
+
+@pytest.mark.asyncio
+async def test_menu_retry_bound_cannot_be_reset_by_voice_retry() -> None:
+    clock = FakeClock()
+    config = _config()
+    controller = DemoAdmissionController(
+        config, clock=clock, budget_store=InMemoryDemoBudgetStore(config, clock=clock)
+    )
+    assert not controller.selection_allowed("unknown", valid=False)
+    assert await controller.admit_entry(caller_key="caller", call_key="call") is None
+    assert controller.selection_allowed("call", valid=False)
+    clock.advance(10)
+    assert await controller.admit_entry(caller_key="caller", call_key="call") is None
+    assert controller.selection_allowed("call", valid=False)
+    assert not controller.selection_allowed("call", valid=False)
+    assert not controller.selection_allowed("call", valid=True)
+    assert (
+        await controller.admit_entry(caller_key="caller", call_key="call")
+        is DemoRejectionReason.INVALID_ENTRY
+    )
+
+
+@pytest.mark.asyncio
+async def test_original_menu_and_total_deadlines_are_not_reset() -> None:
+    clock = FakeClock()
+    config = _config(max_call_duration_seconds=50, menu_timeout_seconds=45)
+    controller = DemoAdmissionController(
+        config, clock=clock, budget_store=InMemoryDemoBudgetStore(config, clock=clock)
+    )
+    assert await controller.admit_entry(caller_key="caller", call_key="call") is None
+    clock.advance(40)
+    assert await controller.admit_entry(caller_key="caller", call_key="call") is None
+    assert controller.menu_remaining("call") == 5
+    reservation = await controller.reserve(
+        call_key="call", persona_id="history-guide", persona_version=1
+    )
+    assert isinstance(reservation, DemoReservation)
+    clock.advance(4)
+    lease = await controller.claim(reservation.token, call_key="call")
+    assert lease is not None
+    assert controller.remaining_duration(lease) == 6
+    clock.advance(6)
+    assert controller.remaining_duration(lease) == 0
+
+
+@pytest.mark.asyncio
+async def test_expired_menu_and_reservation_cannot_reopen() -> None:
+    clock = FakeClock()
+    config = _config()
+    controller = DemoAdmissionController(
+        config, clock=clock, budget_store=InMemoryDemoBudgetStore(config, clock=clock)
+    )
+    assert await controller.admit_entry(caller_key="first", call_key="menu") is None
+    assert await controller.admit_entry(caller_key="second", call_key="reserved") is None
+    reservation = await controller.reserve(
+        call_key="reserved", persona_id="history-guide", persona_version=1
+    )
+    assert isinstance(reservation, DemoReservation)
+    clock.advance(46)
+    assert not controller.selection_allowed("menu", valid=True)
+    assert await controller.claim(reservation.token, call_key="reserved") is None
+    for call_key in ("menu", "reserved"):
+        assert (
+            await controller.admit_entry(caller_key="retry", call_key=call_key)
+            is DemoRejectionReason.INVALID_ENTRY
+        )
+
+
+@pytest.mark.asyncio
+async def test_stalled_ledger_does_not_extend_original_menu_deadline() -> None:
+    release = threading.Event()
+
+    class BlockedLedger:
+        def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
+            release.wait(timeout=2)
+            return BudgetAvailability.AVAILABLE
+
+        def admit(self, call_key: str, *, caller_key: str) -> bool:
+            pytest.fail("Expired entry must not proceed to admission")
+
+    controller = DemoAdmissionController(
+        _config(menu_timeout_seconds=0.02), budget_store=BlockedLedger()
+    )
+    try:
+        rejection = await asyncio.wait_for(
+            controller.admit_entry(caller_key="caller", call_key="call"), timeout=1
+        )
+        assert rejection is DemoRejectionReason.BUDGET
+        assert not controller.selection_allowed("call", valid=True)
+    finally:
+        release.set()

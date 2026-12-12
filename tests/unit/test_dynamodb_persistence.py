@@ -5,12 +5,20 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from botocore.exceptions import ClientError  # type: ignore[import-untyped]
+from botocore.exceptions import (  # type: ignore[import-untyped]
+    ClientError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 
 from realtime_voice_agent.config import PersistenceRuntimeConfig
 from realtime_voice_agent.persistence.dynamodb import DynamoPersistenceStore
 from realtime_voice_agent.persistence.errors import PersistenceError
-from realtime_voice_agent.persistence.models import TranscriptTurn
+from realtime_voice_agent.persistence.models import (
+    PersistedSessionStatus,
+    SessionTerminal,
+    TranscriptTurn,
+)
 from realtime_voice_agent.transcript import TranscriptSpeaker
 
 
@@ -21,6 +29,7 @@ class FakeDynamoClient:
         self.transcript_items: list[dict[str, object]] = []
         self.put_requests: list[dict[str, object]] = []
         self.transaction_requests: list[list[dict[str, object]]] = []
+        self.update_requests: list[dict[str, object]] = []
         self.reject_put = False
         self.put_error_code: str | None = None
 
@@ -49,6 +58,10 @@ class FakeDynamoClient:
                 "PutItem",
             )
         self.put_requests.append(dict(request))
+        return {}
+
+    def update_item(self, **request: object) -> dict[str, object]:
+        self.update_requests.append(dict(request))
         return {}
 
     def transact_write_items(self, **request: object) -> dict[str, object]:
@@ -129,6 +142,30 @@ _CONFIG = PersistenceRuntimeConfig(
     max_attempts=3,
     retry_base_delay_seconds=0.1,
 )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        EndpointConnectionError(endpoint_url="https://private.invalid"),
+        ReadTimeoutError(endpoint_url="https://private.invalid"),
+    ],
+)
+def test_persona_lookup_normalizes_sdk_failures_without_endpoint_details(
+    failure: Exception,
+) -> None:
+    class OfflineClient:
+        def get_item(self, **request: object) -> dict[str, object]:
+            raise failure
+
+    store = DynamoPersistenceStore(_CONFIG, client=OfflineClient())
+    with pytest.raises(PersistenceError) as captured:
+        store.get_persona("concierge")
+
+    assert str(captured.value) == "PERSONA_GET_FAILED"
+    assert captured.value.__cause__ is failure
+    assert captured.value.code == type(failure).__name__
+    assert captured.value.retryable is False
 
 
 def test_persona_list_filters_active_pointer_and_decodes_integer_versions() -> None:
@@ -296,3 +333,56 @@ def _turn_item(
         "created_at": {"S": "2026-08-04T12:00:00+00:00"},
         "expires_at": {"N": "1786435200"},
     }
+
+
+def test_terminal_usage_counters_and_coverage_are_persisted_with_lifecycle() -> None:
+    client = FakeDynamoClient()
+    store = DynamoPersistenceStore(_CONFIG, client=client)
+    terminal = SessionTerminal(
+        session_id="session",
+        status=PersistedSessionStatus.DISCONNECTED,
+        outcome="DISCONNECTED",
+        termination_reason="IDLE_TIMEOUT",
+        ended_at=datetime(2026, 8, 4, tzinfo=UTC),
+        duration_ms=60_000,
+        inbound_media_frames=100,
+        nova_input_frames=100,
+        nova_input_pcm16_bytes=64_000,
+        nova_response_audio_events=5,
+        outbound_media_frames=5,
+        outbound_mulaw_bytes=800,
+        caller_turns=1,
+        agent_turns=1,
+        failure_code=None,
+        cleanup_error_code=None,
+        nova_input_speech_tokens=11,
+        nova_input_text_tokens=12,
+        nova_output_speech_tokens=13,
+        nova_output_text_tokens=14,
+        nova_usage_status="PARTIAL",
+        nova_usage_observed_streams=1,
+        nova_usage_expected_streams=2,
+    )
+
+    assert store.finish_session(terminal) is True
+    request = client.update_requests[0]
+    values = request["ExpressionAttributeValues"]
+    assert isinstance(values, dict)
+    assert values[":input_speech"] == {"N": "11"}
+    assert values[":input_text"] == {"N": "12"}
+    assert values[":output_speech"] == {"N": "13"}
+    assert values[":output_text"] == {"N": "14"}
+    assert values[":usage_status"] == {"S": "PARTIAL"}
+    assert values[":usage_observed"] == {"N": "1"}
+    assert values[":usage_expected"] == {"N": "2"}
+    expression = str(request["UpdateExpression"])
+    for attribute, value in (
+        ("nova_input_speech_tokens", ":input_speech"),
+        ("nova_input_text_tokens", ":input_text"),
+        ("nova_output_speech_tokens", ":output_speech"),
+        ("nova_output_text_tokens", ":output_text"),
+        ("nova_usage_status", ":usage_status"),
+        ("nova_usage_observed_streams", ":usage_observed"),
+        ("nova_usage_expected_streams", ":usage_expected"),
+    ):
+        assert f"{attribute} = {value}" in expression

@@ -55,7 +55,7 @@
                 <a class="button button-primary" href="tel:+12675738471"><svg class="icon" aria-hidden="true"><use href="#icon-phone"></use></svg> Call Live Demo</a>
                 <a class="button button-outline" href="#architecture">Explore architecture <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a>
               </div>
-              <a class="number-link" href="tel:+12675738471">(267) 573-8471 <span>Up to 5 minutes · No signup</span></a>
+              <a class="number-link" href="tel:+12675738471">(267) 573-8471 <span>Up to 3 minutes · No signup</span></a>
             </div>
           </div>
 
@@ -150,21 +150,21 @@
               <span class="signal-arrow" aria-hidden="true"><svg viewBox="0 0 30 24"><path d="M2 8h26m-4-4 4 4-4 4M28 16H2m4-4-4 4 4 4"></path></svg></span>
               <details class="signal-node"><summary><span class="node-number">04 / MODEL</span><svg class="node-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m5-8v12m4-15v18m4-15v12m5-8v4"></path></svg><strong>Nova 2 Sonic</strong><small>PCM · 16 kHz in / 24 kHz out</small><span class="expand-mark" aria-hidden="true"></span></summary><p>Amazon Bedrock provides the speech-to-speech model. A selected persona prompt guides its conversation.</p></details>
             </div>
-            <div class="support-path"><span class="support-source">FROM THE FASTAPI RUNTIME</span><div class="support-services"><div><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"></ellipse><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"></path></svg><strong>DynamoDB</strong><span>Persona configuration<br>Session lifecycle</span></div><div><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5m0 14h18M6 15l4-5 4 3 6-9"></path></svg><strong>CloudWatch</strong><span>Redacted logs<br>Metrics and alarms</span></div></div><span class="support-note">Off the media path</span></div>
+            <div class="support-path"><span class="support-source">FROM THE FASTAPI RUNTIME</span><div class="support-services"><div><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"></ellipse><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"></path></svg><strong>DynamoDB</strong><span>Persona configuration<br>Session lifecycle</span></div><div><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5m0 14h18M6 15l4-5 4 3 6-9"></path></svg><strong>EC2</strong><span>Redacted logs<br>Service health</span></div></div><span class="support-note">Off the media path</span></div>
           </div>
           <a class="architecture-document" href="https://github.com/mattmuldoon48/realtime-voice-agent/blob/main/docs/architecture.md" target="_blank" rel="noreferrer">Read the architecture and design tradeoffs <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a>
           <div class="engineering-header" id="engineering"><div class="eyebrow"><span class="section-index">04 /</span> ENGINEERING DECISIONS</div><h2>How the runtime handles calls.</h2></div>
           <div class="engineering-grid">
             <article><span class="engineering-number">01</span><h3>Interruption is part of the protocol.</h3><p>When the caller speaks over the agent, the runtime clears stale playback rather than letting queued audio talk over them.</p></article>
             <article><span class="engineering-number">02</span><h3>State belongs to the call.</h3><p>Each CallSession owns its queues, resamplers, tasks, and cleanup. Persistence and telemetry stay outside the real-time media path.</p></article>
-            <article><span class="engineering-number">03</span><h3>A public number needs limits.</h3><p>Signature validation, caller and capacity checks, rolling budgets, and a five-minute cap constrain access and resource use.</p></article>
+            <article><span class="engineering-number">03</span><h3>A public number needs limits.</h3><p>Signature validation, caller and capacity checks, durable rolling budgets, and a three-minute cap constrain access and resource use.</p></article>
           </div>
-          <div class="stack-line" id="stack"><span>BUILT WITH</span><p>Python · FastAPI · Twilio · Amazon Bedrock · DynamoDB · CloudWatch · ECS / Fargate · AWS CDK</p><a href="https://github.com/mattmuldoon48/realtime-voice-agent" target="_blank" rel="noreferrer">View GitHub <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div>
+          <div class="stack-line" id="stack"><span>BUILT WITH</span><p>Python · FastAPI · Twilio · Amazon Bedrock · DynamoDB · EC2 · CloudFront · CloudFormation</p><a href="https://github.com/mattmuldoon48/realtime-voice-agent" target="_blank" rel="noreferrer">View GitHub <svg class="icon" aria-hidden="true"><use href="#icon-arrow"></use></svg></a></div>
         </div>
       </section>
 
       <section class="closing-section" aria-labelledby="closing-title">
-        <div class="container closing-layout"><div><div class="eyebrow">TRY THE DEMO</div><h2 id="closing-title">Try it with a question<br>of your own.</h2><p>Choose a persona with your phone keypad, then start talking.</p></div><div class="closing-actions"><a class="button button-primary" href="tel:+12675738471"><svg class="icon" aria-hidden="true"><use href="#icon-phone"></use></svg> Call Live Demo</a><a class="closing-number" href="tel:+12675738471">(267) 573-8471</a><span class="closing-note">Inbound calls only · 5-minute sessions<br>Standard call rates may apply</span></div></div>
+        <div class="container closing-layout"><div><div class="eyebrow">TRY THE DEMO</div><h2 id="closing-title">Try it with a question<br>of your own.</h2><p>Choose a persona with your phone keypad, then start talking.</p></div><div class="closing-actions"><a class="button button-primary" href="tel:+12675738471"><svg class="icon" aria-hidden="true"><use href="#icon-phone"></use></svg> Call Live Demo</a><a class="closing-number" href="tel:+12675738471">(267) 573-8471</a><span class="closing-note">Inbound calls only · 3-minute calls<br>Standard call rates may apply</span></div></div>
       </section>
     </main>
 

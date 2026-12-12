@@ -6,11 +6,13 @@ import asyncio
 import base64
 import threading
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
 import structlog
+from structlog.testing import capture_logs
 from structlog.typing import FilteringBoundLogger
 
 from realtime_voice_agent.audio.codecs import encode_twilio_mulaw_payload
@@ -23,6 +25,9 @@ from realtime_voice_agent.nova.events import (
     NovaServerEvent,
     NovaSessionState,
     OutputAudio,
+    TokenUsage,
+    UsageEvent,
+    UsageUnavailable,
 )
 from realtime_voice_agent.observability.models import MetricDatum, MetricName, TelemetryPublisher
 from realtime_voice_agent.persistence.errors import PersistenceError
@@ -97,6 +102,7 @@ class FakeNovaTransport:
         self.started = asyncio.Event()
         self.close_started = asyncio.Event()
         self.audio_received = asyncio.Event()
+        self.text_sent = asyncio.Event()
         self.close_finished = asyncio.Event()
         self.events_cancelled = asyncio.Event()
         self.sent_audio: list[bytes] = []
@@ -125,6 +131,7 @@ class FakeNovaTransport:
 
     async def send_text(self, text: str) -> None:
         self.sent_text.append(text)
+        self.text_sent.set()
 
     async def start_audio_input(self) -> None:
         assert self._state is NovaSessionState.ACTIVE
@@ -968,6 +975,8 @@ def _session(
     persistence_max_attempts: int = 3,
     persistence_retry_base_delay_seconds: float = 0.1,
     initial_text_prompt: str | None = None,
+    idle_timeout_seconds: float | None = None,
+    idle_warning_seconds: float = 15,
 ) -> CallSession:
     logger = cast(FilteringBoundLogger, structlog.get_logger())
     return CallSession(
@@ -983,6 +992,8 @@ def _session(
         persistence_queue_max_events=persistence_queue_max_events,
         transcript_retention_days=7,
         initial_text_prompt=initial_text_prompt,
+        idle_timeout_seconds=idle_timeout_seconds,
+        idle_warning_seconds=idle_warning_seconds,
         telemetry=telemetry,
         environment="test",
         clock=clock,
@@ -1019,3 +1030,283 @@ def _media_event(*, sequence_number: int, chunk: int) -> MediaEvent:
         payload=encode_twilio_mulaw_payload(b"\x00\x00" * 160),
         track="inbound",
     )
+
+
+def _usage_event(*, generation: int = 0, tokens: int = 10) -> UsageEvent:
+    return UsageEvent(
+        session_id="nova-session",
+        prompt_name="prompt",
+        completion_id="completion",
+        delta=TokenUsage(1, 1, 1, 1),
+        total=TokenUsage(tokens, 2, 3, 4),
+        total_input_tokens=tokens + 2,
+        total_output_tokens=7,
+        total_tokens=tokens + 9,
+        generation=generation,
+    )
+
+
+async def test_terminal_persists_deduplicated_usage_including_close_and_rotation() -> None:
+    first = _usage_event()
+    nova = FakeNovaTransport(
+        events_on_close=[
+            first,
+            replace(first, total=TokenUsage(15, 2, 3, 4), total_input_tokens=17, total_tokens=24),
+            _usage_event(generation=1, tokens=5),
+        ]
+    )
+    repository = FakeSessionRepository()
+    session = _session(nova=nova, queue_max_frames=4, repository=repository)
+    session.handle_event(_start_event())
+    await nova.started.wait()
+    await nova.output_events.put(first)
+    await nova.output_events.put(ContinuationStarted(generation=1, history_turns=0))
+
+    await session.close()
+
+    terminal = repository.terminals[0]
+    assert terminal.nova_input_speech_tokens == 20
+    assert terminal.nova_input_text_tokens == 4
+    assert terminal.nova_output_speech_tokens == 6
+    assert terminal.nova_output_text_tokens == 8
+    assert terminal.nova_usage_status == "OBSERVED"
+    assert terminal.nova_usage_observed_streams == terminal.nova_usage_expected_streams == 2
+
+
+@pytest.mark.parametrize(
+    ("events", "status"),
+    [
+        ([], "MISSING"),
+        ([_usage_event(), UsageUnavailable()], "PARTIAL"),
+        ([_usage_event(), ContinuationStarted(generation=1, history_turns=0)], "PARTIAL"),
+    ],
+)
+async def test_terminal_discloses_missing_or_partial_usage(
+    events: list[NovaServerEvent], status: str
+) -> None:
+    nova = FakeNovaTransport(events_on_close=events)
+    repository = FakeSessionRepository()
+    session = _session(nova=nova, queue_max_frames=4, repository=repository)
+    session.handle_event(_start_event())
+    await nova.started.wait()
+
+    await session.close()
+
+    assert repository.terminals[0].nova_usage_status == status
+
+
+async def test_continuous_silence_is_forwarded_but_warns_once_and_disconnects() -> None:
+    nova = FakeNovaTransport()
+    repository = FakeSessionRepository()
+    session = _session(
+        nova=nova,
+        queue_max_frames=8,
+        repository=repository,
+        idle_timeout_seconds=0.04,
+        idle_warning_seconds=0.04,
+    )
+    session.handle_event(_start_event())
+
+    async def silence() -> None:
+        sequence = 2
+        while not session.closed:
+            session.handle_event(_media_event(sequence_number=sequence, chunk=sequence - 1))
+            sequence += 1
+            await asyncio.sleep(0.005)
+
+    feeder = asyncio.create_task(silence())
+    try:
+        assert await asyncio.wait_for(session.next_outbound_message(), timeout=1) is None
+        assert len(nova.sent_text) == 1
+        assert len(nova.sent_audio) > 1
+        assert all(not any(frame) for frame in nova.sent_audio)
+        assert session.snapshot.termination_reason is CallTerminationReason.IDLE_TIMEOUT
+    finally:
+        await feeder
+        await session.close()
+    assert repository.terminals[0].termination_reason == "IDLE_TIMEOUT"
+
+
+async def test_sustained_caller_speech_cancels_warning_grace() -> None:
+    nova = FakeNovaTransport()
+    session = _session(
+        nova=nova,
+        queue_max_frames=8,
+        idle_timeout_seconds=0.12,
+        idle_warning_seconds=0.06,
+    )
+    session.handle_event(_start_event())
+    try:
+        await asyncio.wait_for(nova.text_sent.wait(), timeout=1)
+        voiced = encode_twilio_mulaw_payload(b"\xd0\x07\x30\xf8" * 80)
+        for index in range(5):
+            session.handle_event(
+                replace(_media_event(sequence_number=index + 2, chunk=index + 1), payload=voiced)
+            )
+        await asyncio.sleep(0.08)
+        assert not session.closed
+        assert len(nova.sent_text) == 1
+        assert await asyncio.wait_for(session.next_outbound_message(), timeout=1) is None
+        assert len(nova.sent_text) == 2
+    finally:
+        await session.close()
+
+
+async def test_short_click_does_not_cancel_idle_warning() -> None:
+    nova = FakeNovaTransport()
+    session = _session(
+        nova=nova,
+        queue_max_frames=4,
+        idle_timeout_seconds=0.02,
+        idle_warning_seconds=0.04,
+    )
+    session.handle_event(_start_event())
+    try:
+        await asyncio.wait_for(nova.text_sent.wait(), timeout=1)
+        session.handle_event(
+            replace(
+                _media_event(sequence_number=2, chunk=1),
+                payload=encode_twilio_mulaw_payload(b"\xff\x7f" + b"\x00\x00" * 159),
+            )
+        )
+        assert await asyncio.wait_for(session.next_outbound_message(), timeout=1) is None
+        assert len(nova.sent_text) == 1
+    finally:
+        await session.close()
+
+
+async def test_idle_waits_for_assistant_playback_acknowledgement() -> None:
+    nova = FakeNovaTransport()
+    session = _session(
+        nova=nova,
+        queue_max_frames=4,
+        idle_timeout_seconds=0.03,
+        idle_warning_seconds=0.03,
+    )
+    session.handle_event(_start_event())
+    try:
+        await nova.output_events.put(OutputAudio(pcm16le_24khz=b"\x01\x00" * 480))
+        await nova.output_events.put(CompletionEnded())
+        audio = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(audio, TwilioMediaCommand)
+        session.record_outbound_sent(audio)
+        mark = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(mark, TwilioMarkCommand)
+        session.record_outbound_sent(mark)
+        await asyncio.sleep(0.08)
+        assert not session.closed
+        assert nova.sent_text == []
+
+        session.handle_event(MarkEvent(sequence_number=2, name=mark.name))
+        assert await asyncio.wait_for(session.next_outbound_message(), timeout=1) is None
+        assert len(nova.sent_text) == 1
+    finally:
+        await session.close()
+
+
+async def test_warning_playback_and_transcript_do_not_extend_its_own_grace() -> None:
+    nova = FakeNovaTransport()
+    session = _session(
+        nova=nova,
+        queue_max_frames=4,
+        idle_timeout_seconds=0.02,
+        idle_warning_seconds=0.04,
+    )
+    session.handle_event(_start_event())
+    try:
+        await asyncio.wait_for(nova.text_sent.wait(), timeout=1)
+        await nova.output_events.put(
+            FinalTranscript(
+                speaker=TranscriptSpeaker.CALLER,
+                text=nova.sent_text[0],
+                source_event_id="cross-modal-warning",
+            )
+        )
+        await nova.output_events.put(OutputAudio(pcm16le_24khz=b"\x01\x00" * 480))
+        await nova.output_events.put(CompletionEnded())
+        assert isinstance(await session.next_outbound_message(), TwilioMediaCommand)
+        assert isinstance(await session.next_outbound_message(), TwilioMarkCommand)
+        assert await asyncio.wait_for(session.next_outbound_message(), timeout=1) is None
+        assert len(nova.sent_text) == 1
+    finally:
+        await session.close()
+
+
+async def test_idle_timer_waits_for_startup_and_is_cancelled_on_cleanup() -> None:
+    nova = FakeNovaTransport(block_start=True)
+    session = _session(
+        nova=nova,
+        queue_max_frames=4,
+        idle_timeout_seconds=0.02,
+        idle_warning_seconds=0.02,
+    )
+    session.handle_event(_start_event())
+    await asyncio.sleep(0.06)
+    assert nova.sent_text == []
+    assert not session.closed
+    await session.close()
+    await asyncio.sleep(0.04)
+    assert nova.sent_text == []
+    assert all(task.get_name() != "call-idle-guard" for task in asyncio.all_tasks())
+
+
+async def test_close_cancels_active_idle_guard_without_late_warning() -> None:
+    nova = FakeNovaTransport()
+    session = _session(nova=nova, queue_max_frames=4, idle_timeout_seconds=0.04)
+    session.handle_event(_start_event())
+    await nova.started.wait()
+    await session.close()
+    await asyncio.sleep(0.06)
+    assert nova.sent_text == []
+    assert all(task.get_name() != "call-idle-guard" for task in asyncio.all_tasks())
+
+
+async def test_blocked_idle_warning_send_cannot_bypass_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nova = FakeNovaTransport()
+    cancelled = asyncio.Event()
+
+    async def blocked_send(text: str) -> None:
+        nova.sent_text.append(text)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(nova, "send_text", blocked_send)
+    session = _session(
+        nova=nova,
+        queue_max_frames=4,
+        idle_timeout_seconds=0.02,
+        idle_warning_seconds=0.02,
+    )
+    session.handle_event(_start_event())
+    try:
+        assert await asyncio.wait_for(session.next_outbound_message(), timeout=1) is None
+        assert session.snapshot.termination_reason is CallTerminationReason.IDLE_TIMEOUT
+        assert cancelled.is_set()
+    finally:
+        await session.close()
+
+
+async def test_usage_summary_is_aggregated_once_without_provider_identifiers() -> None:
+    event = replace(
+        _usage_event(),
+        session_id="private-provider-session",
+        prompt_name="private-provider-prompt",
+        completion_id="private-provider-completion",
+    )
+    nova = FakeNovaTransport(events_on_close=[event, event])
+    with capture_logs() as logs:
+        session = _session(nova=nova, queue_max_frames=4)
+        session.handle_event(_start_event())
+        await nova.started.wait()
+        await session.close()
+        await session.close()
+
+    summaries = [entry for entry in logs if "nova_usage_status" in entry]
+    assert len(summaries) == 1
+    assert summaries[0]["nova_input_speech_tokens"] == 10
+    assert summaries[0]["nova_usage_status"] == "OBSERVED"
+    assert all("private-provider-" not in str(entry) for entry in logs)

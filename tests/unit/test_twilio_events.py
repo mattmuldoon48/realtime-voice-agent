@@ -14,6 +14,7 @@ from realtime_voice_agent.telephony.events import (
     TwilioProtocolError,
     parse_twilio_event,
 )
+from realtime_voice_agent.telephony.webhook import build_demo_menu_twiml
 
 
 def valid_start_event() -> dict[str, object]:
@@ -178,3 +179,17 @@ def test_outbound_media_mark_and_clear_commands_have_exact_twilio_shapes() -> No
         "event": "clear",
         "streamSid": media.stream_sid,
     }
+
+
+def test_demo_gather_reports_no_input_and_uses_remaining_menu_time() -> None:
+    twiml = build_demo_menu_twiml(
+        selection_url="https://example.com/select-persona",
+        persona_options=(("1", "History guide"),),
+        max_duration_seconds=180,
+        remaining_menu_seconds=2.5,
+    )
+    assert 'actionOnEmptyResult="true"' in twiml
+    assert 'action="https://example.com/select-persona"' in twiml
+    assert 'timeout="2"' in twiml
+    assert 'numDigits="1"' in twiml
+    assert "<Hangup" in twiml

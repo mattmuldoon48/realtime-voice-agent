@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import TypedDict
 
 from realtime_voice_agent.transcript import TranscriptSpeaker
 
@@ -85,6 +86,18 @@ class SessionStart:
     expires_at: int
 
 
+class UsageMetadata(TypedDict):
+    """Observed usage coverage; these counters are not an authoritative bill."""
+
+    nova_input_speech_tokens: int
+    nova_input_text_tokens: int
+    nova_output_speech_tokens: int
+    nova_output_text_tokens: int
+    nova_usage_status: str
+    nova_usage_observed_streams: int
+    nova_usage_expected_streams: int
+
+
 @dataclass(frozen=True, slots=True)
 class SessionTerminal:
     """Final lifecycle update written exactly once for one call."""
@@ -105,6 +118,13 @@ class SessionTerminal:
     agent_turns: int
     failure_code: str | None
     cleanup_error_code: str | None
+    nova_input_speech_tokens: int
+    nova_input_text_tokens: int
+    nova_output_speech_tokens: int
+    nova_output_text_tokens: int
+    nova_usage_status: str
+    nova_usage_observed_streams: int
+    nova_usage_expected_streams: int
 
 
 @dataclass(frozen=True, slots=True)

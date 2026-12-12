@@ -8,7 +8,10 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from realtime_voice_agent.nova.continuation import ContinuingNovaSonicTransport
+from realtime_voice_agent.nova.continuation import (
+    _EVENT_QUEUE_MAX_ITEMS,
+    ContinuingNovaSonicTransport,
+)
 from realtime_voice_agent.nova.events import (
     ContinuationFailed,
     ContinuationStarted,
@@ -16,8 +19,12 @@ from realtime_voice_agent.nova.events import (
     NovaServerEvent,
     NovaSessionState,
     OutputAudio,
+    TokenUsage,
+    UsageEvent,
+    UsageUnavailable,
     build_history_events,
 )
+from realtime_voice_agent.nova.usage import NovaUsageAccumulator
 from realtime_voice_agent.transcript import (
     ConversationHistoryTurn,
     ConversationRole,
@@ -35,11 +42,13 @@ class FakeTransport:
         close_error: Exception | None = None,
         block_start: bool = False,
         block_close: bool = False,
+        events_on_close: tuple[NovaServerEvent, ...] = (),
     ) -> None:
         self._state = NovaSessionState.NEW
         self._start_error = start_error
         self._send_error = send_error
         self._close_error = close_error
+        self._events_on_close = events_on_close
         self._start_gate = asyncio.Event()
         self._close_gate = asyncio.Event()
         self._close_lock = asyncio.Lock()
@@ -104,6 +113,8 @@ class FakeTransport:
             await self._close_gate.wait()
             self.close_calls += 1
             self._state = NovaSessionState.CLOSED
+            for event in self._events_on_close:
+                await self._events.put(event)
             await self._events.put(None)
             if self._close_error is not None:
                 raise self._close_error
@@ -375,3 +386,97 @@ async def _next_of_type[
         event = await _next(manager)
         if isinstance(event, event_type):
             return event
+
+
+def _usage(speech_tokens: int) -> UsageEvent:
+    return UsageEvent(
+        session_id="nova-session",
+        prompt_name="prompt",
+        completion_id="completion",
+        delta=TokenUsage(input_speech_tokens=1),
+        total=TokenUsage(input_speech_tokens=speech_tokens),
+        total_input_tokens=speech_tokens,
+        total_output_tokens=0,
+        total_tokens=speech_tokens,
+    )
+
+
+async def test_usage_survives_suppression_retirement_and_terminal_drain() -> None:
+    initial = FakeTransport(block_close=True)
+    replacement = FakeTransport(block_start=True, events_on_close=(_usage(4),))
+    transports = iter((initial, replacement))
+    manager = ContinuingNovaSonicTransport(factory=lambda: next(transports), rotation_seconds=0.05)
+    usage = NovaUsageAccumulator()
+    await manager.start(system_prompt="Keep responses brief.")
+    await manager.start_audio_input()
+
+    await _next_of_type(manager, ContinuationStarted)
+    await initial.emit(_usage(5))
+    suppressed_usage = await _next_of_type(manager, UsageEvent)
+    assert suppressed_usage.generation == 0
+    usage.observe(suppressed_usage)
+
+    replacement.release_start()
+    await asyncio.wait_for(initial.close_started.wait(), timeout=1)
+    await initial.emit(_usage(10))
+    await replacement.emit(_usage(3))
+    observed = [await _next_of_type(manager, UsageEvent) for _ in range(2)]
+    assert {(event.generation, event.total_input_tokens) for event in observed} == {(0, 10), (1, 3)}
+    for event in observed:
+        usage.observe(event)
+    initial.release_close()
+    await _next_of_type(manager, ContinuationSucceeded)
+
+    await manager.close()
+    final_events = [event async for event in manager.events()]
+    assert len(final_events) == 1
+    final_usage = final_events[0]
+    assert isinstance(final_usage, UsageEvent)
+    assert final_usage.generation == 1
+    usage.observe(final_usage)
+    assert usage.totals.input_speech_tokens == 14
+    assert usage.status == "OBSERVED"
+
+
+async def test_handoff_rejects_replacement_that_ended_during_startup() -> None:
+    class EarlyEofTransport(FakeTransport):
+        async def start_audio_input(self) -> None:
+            await self.emit(_usage(3))
+            await self._events.put(None)
+            await asyncio.sleep(0)  # Let the pending reader see EOF before handoff.
+
+    initial = FakeTransport()
+    replacement = EarlyEofTransport()
+    transports = iter((initial, replacement))
+    manager = ContinuingNovaSonicTransport(factory=lambda: next(transports), rotation_seconds=0.01)
+    await manager.start(system_prompt="Test prompt")
+    await manager.start_audio_input()
+    try:
+        assert isinstance(await _next(manager), ContinuationStarted)
+        usage = await _next_of_type(manager, UsageEvent)
+        assert usage.generation == 1
+        result = await _next(manager)
+        assert isinstance(result, ContinuationFailed)
+        assert result.phase == "HANDOFF"
+        assert replacement.close_calls == 1
+        assert initial.close_calls == 0
+        await manager.send_audio(bytes(2))
+        assert initial.sent_audio == [bytes(2)]
+    finally:
+        await manager.close()
+
+
+@pytest.mark.parametrize("extra_events", [0, 1])
+async def test_close_with_full_usage_queue_never_waits_for_consumer(extra_events: int) -> None:
+    reports = tuple(_usage(i + 1) for i in range(_EVENT_QUEUE_MAX_ITEMS + extra_events))
+    initial = FakeTransport(events_on_close=reports)
+    manager = ContinuingNovaSonicTransport(factory=lambda: initial, rotation_seconds=420)
+    await manager.start(system_prompt="Test prompt")
+    await asyncio.wait_for(manager.close(), timeout=2)
+
+    async with asyncio.timeout(1):
+        received = [event async for event in manager.events()]
+        assert [event async for event in manager.events()] == []
+    assert received[:_EVENT_QUEUE_MAX_ITEMS] == list(reports[:_EVENT_QUEUE_MAX_ITEMS])
+    expected_tail = [UsageUnavailable(generation=0)] if extra_events else []
+    assert received[_EVENT_QUEUE_MAX_ITEMS:] == expected_tail

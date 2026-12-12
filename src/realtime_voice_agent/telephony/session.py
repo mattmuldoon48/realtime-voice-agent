@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import audioop
 import hashlib
+import math
 import uuid
 from collections import deque
 from collections.abc import Callable
@@ -30,8 +32,11 @@ from realtime_voice_agent.nova.events import (
     InterruptionStarted,
     NovaSessionState,
     OutputAudio,
+    UsageEvent,
+    UsageUnavailable,
 )
 from realtime_voice_agent.nova.transport import NovaSonicTransport
+from realtime_voice_agent.nova.usage import NovaUsageAccumulator
 from realtime_voice_agent.observability.call_metrics import CallMetrics
 from realtime_voice_agent.observability.models import (
     MetricComponent,
@@ -46,6 +51,7 @@ from realtime_voice_agent.persistence.models import (
     SessionStart,
     SessionTerminal,
     TranscriptTurn,
+    UsageMetadata,
 )
 from realtime_voice_agent.persistence.ports import SessionRepository
 from realtime_voice_agent.telephony.events import (
@@ -103,6 +109,7 @@ class CallTerminationReason(StrEnum):
     PERSISTENCE_ERROR = "PERSISTENCE_ERROR"
     INTERNAL_ERROR = "INTERNAL_ERROR"
     DEMO_TIME_LIMIT = "DEMO_TIME_LIMIT"
+    IDLE_TIMEOUT = "IDLE_TIMEOUT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +244,8 @@ class CallSession:
         persist_transcripts: bool = True,
         initial_text_prompt: str | None = None,
         telemetry: TelemetryPublisher | None = None,
+        idle_timeout_seconds: float | None = None,
+        idle_warning_seconds: float = 15,
         persistence_max_attempts: int = 3,
         persistence_retry_base_delay_seconds: float = 0.1,
         environment: str = "local",
@@ -260,6 +269,12 @@ class CallSession:
             raise ValueError("expected Twilio account SID must not be blank")
         if initial_text_prompt is not None and not initial_text_prompt.strip():
             raise ValueError("initial text prompt must not be blank")
+        if idle_timeout_seconds is not None and (
+            not math.isfinite(idle_timeout_seconds) or idle_timeout_seconds <= 0
+        ):
+            raise ValueError("idle timeout must be finite and positive")
+        if not math.isfinite(idle_warning_seconds) or idle_warning_seconds <= 0:
+            raise ValueError("idle warning grace must be finite and positive")
         self._logger = logger
         self._expected_twilio_account_sid = expected_twilio_account_sid
         self._malformed_frame_limit = malformed_frame_limit
@@ -273,6 +288,14 @@ class CallSession:
         self._persistence_retry_base_delay_seconds = persistence_retry_base_delay_seconds
         self._persist_transcripts = persist_transcripts
         self._initial_text_prompt = initial_text_prompt
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._idle_warning_seconds = idle_warning_seconds
+        self._last_conversation_activity = 0.0
+        self._idle_warning_deadline: float | None = None
+        self._idle_changed = asyncio.Event()
+        self._idle_playback_marks: set[str] = set()
+        self._voiced_seconds = 0.0
+        self._usage = NovaUsageAccumulator()
         self._state = CallSessionState.STARTING
         self._outcome: CallOutcome | None = None
         self._termination_reason: CallTerminationReason | None = None
@@ -323,6 +346,8 @@ class CallSession:
         self._cleanup_error_code: str | None = None
         self._failure_event = asyncio.Event()
         self._nova_task: asyncio.Task[None] | None = None
+        self._audio_writer_task: asyncio.Task[None] | None = None
+        self._idle_task: asyncio.Task[None] | None = None
         self._close_lock = asyncio.Lock()
         self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=audio_queue_max_frames)
         self._outbound_buffer = _OutboundCommandBuffer(outbound_queue_max_frames)
@@ -473,6 +498,9 @@ class CallSession:
             cleared = event.name in self._cleared_mark_names
             self._pending_mark_names.discard(event.name)
             self._cleared_mark_names.discard(event.name)
+            if event.name in self._idle_playback_marks:
+                self._idle_playback_marks.discard(event.name)
+                self._record_assistant_activity()
             self._logger.info(
                 "twilio_playback_mark_received",
                 sequence_number=event.sequence_number,
@@ -511,6 +539,11 @@ class CallSession:
                 return
             self.disconnect(CallTerminationReason.APPLICATION_SHUTDOWN)
             self._publish_outbound_end()
+            if self._idle_task is not None:
+                self._idle_task.cancel()
+                await asyncio.gather(self._idle_task, return_exceptions=True)
+            if self._audio_writer_task is not None:
+                self._audio_writer_task.cancel()
             nova_was_active = self._nova.state is NovaSessionState.ACTIVE
             nova_closed_cleanly = False
             nova_close_task = asyncio.create_task(
@@ -561,6 +594,8 @@ class CallSession:
                             "nova_worker_cancel_timed_out",
                             error_code="NOVA_WORKER_CANCEL_TIMEOUT",
                         )
+            if self._cleanup_error_code is not None or self._failure_code is not None:
+                self._usage.mark_incomplete()
             await self._close_persistence()
             self._cleanup_complete = True
             self._logger.info(
@@ -582,6 +617,7 @@ class CallSession:
                 agent_turns=self._agent_turns,
                 failure_code=self._failure_code,
                 cleanup_error_code=self._cleanup_error_code,
+                **self._usage_metadata(),
             )
 
     def _handle_start(self, event: StartEvent) -> None:
@@ -674,11 +710,21 @@ class CallSession:
                 "Twilio audio queue exceeded its per-call bound",
             ) from error
 
+        if self._idle_timeout_seconds is not None:
+            # Require sustained energy above roughly -36 dBFS, not silent frames
+            # or isolated clicks. Nova barge-in also confirms caller activity.
+            if audioop.rms(pcm16_8khz, 2) >= 500:
+                self._voiced_seconds += len(pcm16_8khz) / (2 * TWILIO_SAMPLE_RATE)
+                if self._voiced_seconds >= 0.1:
+                    self._record_caller_activity()
+            else:
+                self._voiced_seconds = 0.0
+
         self._inbound_media_frames += 1
         self._inbound_mulaw_bytes += len(pcm16_8khz) // 2
         self._inbound_pcm16_bytes += len(pcm16_8khz)
         self._nova_input_pcm16_bytes += len(pcm16_16khz)
-        self._logger.info(
+        self._logger.debug(
             "twilio_inbound_media_queued",
             sequence_number=event.sequence_number,
             chunk=event.chunk,
@@ -693,11 +739,19 @@ class CallSession:
 
     async def _run_nova(self) -> None:
         try:
+            self._usage.expect_generation(0)
             await self._nova.start(system_prompt=self._persona.system_prompt)
+            if self.closed:
+                return
             if self._initial_text_prompt is not None:
                 await self._nova.send_text(self._initial_text_prompt)
                 self._logger.info("nova_initial_greeting_requested")
             await self._nova.start_audio_input()
+            if self._state in _TERMINAL_STATES:
+                return
+            if self._idle_timeout_seconds is not None:
+                self._last_conversation_activity = asyncio.get_running_loop().time()
+                self._idle_task = asyncio.create_task(self._watch_idle(), name="call-idle-guard")
             self._logger.info("nova_input_bridge_started")
             await self._run_nova_workers()
         except asyncio.CancelledError:
@@ -714,14 +768,23 @@ class CallSession:
                 error_type=type(error).__name__,
             )
             self._publish_outbound_end()
+        finally:
+            if self._idle_task is not None:
+                self._idle_task.cancel()
+                await asyncio.gather(self._idle_task, return_exceptions=True)
 
     async def _run_nova_workers(self) -> None:
-        tasks = (
-            asyncio.create_task(self._write_nova_audio(), name="nova-input-writer"),
-            asyncio.create_task(self._observe_nova_events(), name="nova-event-observer"),
+        self._audio_writer_task = asyncio.create_task(
+            self._write_nova_audio(), name="nova-input-writer"
         )
+        observer = asyncio.create_task(self._observe_nova_events(), name="nova-event-observer")
+        tasks = (self._audio_writer_task, observer)
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if self.closed:
+                # Keep consuming terminal usage/transcripts after input stops.
+                await observer
+                return
             for task in done:
                 task.result()
             raise CallSessionError(
@@ -768,6 +831,7 @@ class CallSession:
                         )
                     )
                 self._generation_has_audio = True
+                self._record_assistant_activity()
                 self._enqueue_outbound(
                     TwilioMediaCommand(
                         stream_sid=self._require_stream_sid(),
@@ -779,11 +843,15 @@ class CallSession:
             elif isinstance(event, FinalTranscript):
                 self._enqueue_final_transcript(event)
             elif isinstance(event, InterruptionStarted):
+                self._record_caller_activity()
                 self._handle_interruption(event)
             elif isinstance(event, CompletionEnded):
                 self._enqueue_response_mark()
                 self._logger.info("nova_completion_ended")
+            elif isinstance(event, (UsageEvent, UsageUnavailable)):
+                self._usage.observe(event)
             elif isinstance(event, ContinuationStarted):
+                self._usage.expect_generation(event.generation)
                 self._call_metrics.continuation_attempted()
                 self._logger.info(
                     "nova_continuation_started",
@@ -794,6 +862,7 @@ class CallSession:
                 self._call_metrics.continuation_succeeded()
                 if event.retired_cleanup_failed:
                     self._call_metrics.continuation_failed()
+                    self._usage.mark_incomplete()
                 self._logger.info(
                     "nova_continuation_succeeded",
                     nova_generation=event.generation,
@@ -803,6 +872,7 @@ class CallSession:
                 )
             elif isinstance(event, ContinuationFailed):
                 self._call_metrics.continuation_failed()
+                self._usage.mark_incomplete()
                 self._logger.error(
                     "nova_continuation_failed",
                     error_code="NOVA_CONTINUATION_FAILED",
@@ -822,6 +892,8 @@ class CallSession:
         cleared_pending_marks = len(self._pending_mark_names)
         self._cleared_mark_names.update(self._pending_mark_names)
         self._generation_has_audio = False
+        self._idle_playback_marks.clear()
+        self._idle_changed.set()
         self._outbound_buffer.interrupt(
             TwilioClearCommand(
                 stream_sid=self._require_stream_sid(),
@@ -840,6 +912,7 @@ class CallSession:
             return
         self._generation_has_audio = False
         self._response_sequence += 1
+        self._idle_playback_marks.add(f"response-{self._response_sequence}")
         self._enqueue_outbound(
             TwilioMarkCommand(
                 stream_sid=self._require_stream_sid(),
@@ -919,7 +992,6 @@ class CallSession:
                 error_code=self._persistence_error_code,
                 error_type=type(error).__name__,
             )
-            await self._attempt_terminal_persistence()
 
     async def _dispatch_persistence(self, command: _PersistenceCommand) -> None:
         operation = _persistence_operation(command)
@@ -994,6 +1066,8 @@ class CallSession:
                 )
         else:
             await asyncio.gather(task, return_exceptions=True)
+            if self._persistence_error_code is not None:
+                await self._attempt_terminal_persistence()
         if (
             self._persistence_error_code is not None
             and self._failure_code != self._persistence_error_code
@@ -1004,7 +1078,8 @@ class CallSession:
     async def _attempt_terminal_persistence(self) -> None:
         try:
             terminal = self._build_session_terminal()
-            await asyncio.to_thread(self._session_repository.finish_session, terminal)
+            async with asyncio.timeout(self._cleanup_timeout_seconds):
+                await asyncio.to_thread(self._session_repository.finish_session, terminal)
         except Exception:
             return
 
@@ -1037,7 +1112,74 @@ class CallSession:
             agent_turns=self._agent_turns,
             failure_code=self._failure_code,
             cleanup_error_code=self._cleanup_error_code,
+            **self._usage_metadata(),
         )
+
+    def _usage_metadata(self) -> UsageMetadata:
+        totals = self._usage.totals
+        return {
+            "nova_input_speech_tokens": totals.input_speech_tokens,
+            "nova_input_text_tokens": totals.input_text_tokens,
+            "nova_output_speech_tokens": totals.output_speech_tokens,
+            "nova_output_text_tokens": totals.output_text_tokens,
+            "nova_usage_status": self._usage.status,
+            "nova_usage_observed_streams": self._usage.observed_streams,
+            "nova_usage_expected_streams": self._usage.expected_streams,
+        }
+
+    def _record_caller_activity(self) -> None:
+        if self._idle_timeout_seconds is None or self.closed:
+            return
+        self._last_conversation_activity = asyncio.get_running_loop().time()
+        self._idle_warning_deadline = None
+        self._idle_changed.set()
+
+    def _record_assistant_activity(self) -> None:
+        if self._idle_timeout_seconds is None or self.closed:
+            return
+        if self._idle_warning_deadline is None:
+            self._last_conversation_activity = asyncio.get_running_loop().time()
+        self._idle_changed.set()
+
+    async def _watch_idle(self) -> None:
+        timeout = self._idle_timeout_seconds
+        if timeout is None:
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            while not self.closed:
+                self._idle_changed.clear()
+                if self._idle_warning_deadline is not None:
+                    deadline = self._idle_warning_deadline
+                elif self._generation_has_audio or self._idle_playback_marks:
+                    # Generation can finish long before Twilio playback does.
+                    await self._idle_changed.wait()
+                    continue
+                else:
+                    deadline = self._last_conversation_activity + timeout
+                remaining = deadline - loop.time()
+                if remaining > 0:
+                    try:
+                        await asyncio.wait_for(self._idle_changed.wait(), timeout=remaining)
+                    except TimeoutError:
+                        pass
+                    continue
+                if self._idle_warning_deadline is None:
+                    # Fixed grace: the warning's own output cannot prolong it.
+                    self._idle_warning_deadline = loop.time() + self._idle_warning_seconds
+                    try:
+                        async with asyncio.timeout(self._idle_warning_seconds):
+                            await self._nova.send_text('Say only: "Are you still there?"')
+                    except TimeoutError:
+                        pass
+                else:
+                    self.disconnect(CallTerminationReason.IDLE_TIMEOUT)
+                    self._publish_outbound_end()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._set_failure("NOVA_IDLE_WARNING_FAILED")
+            self._publish_outbound_end()
 
     def _enqueue_outbound(self, message: TwilioOutboundCommand) -> None:
         try:

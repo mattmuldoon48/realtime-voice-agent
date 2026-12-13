@@ -22,10 +22,15 @@ DOMAIN=$(aws cloudformation describe-stacks --stack-name VoiceDemoEdge \
   --query "Stacks[0].Outputs[?OutputKey=='Domain'].OutputValue | [0]" --output text)
 curl --fail --max-time 10 "https://$DOMAIN/health"
 curl --fail --max-time 10 "https://$DOMAIN/ready"
+curl --fail --max-time 10 "https://$DOMAIN/demo-status"
 curl -sS -o /dev/null -w '%{http_code}\n' -X POST "https://$DOMAIN/voice"
 ```
 
-The first two requests should return 200 and the unsigned POST should return 403. A full test also needs persona selection, a WebSocket connection and audible model output. Use a short inbound call with synthetic questions. In Systems Manager Run Command, inspect the instance from the VoiceDemoHost stack with `systemctl status voice`, `docker stats --no-stream voice-demo` or `journalctl -u voice --since '15 min ago'`. Avoid exporting logs or credentials.
+The three GET requests should return 200 and the unsigned POST should return 403. The public `/demo-status` endpoint reports `available`, `busy`, `daily_limit` or `unknown` with anonymous worker totals. Only that endpoint permits cross-origin browser reads from the portfolio origin. The website polls every 30 seconds while visible. The worker shares dependency checks for 15 seconds and checks local occupancy immediately. Status reads never open a call, consume an admission or invoke the model. The normal readiness check and each configured persona must be available for a green indicator. Caller-specific limits still apply.
+
+The [measurement definitions](../../README.md) distinguish simulated checks from live calls. The public sample window lives in memory. Restarting the worker resets those counters. Admission budgets survive restarts. Check for any active telephone calls and recent admissions before replacement.
+
+A full test also needs persona selection, a WebSocket connection and audible model output. Use a short inbound call with synthetic questions. In Systems Manager Run Command, inspect the instance from the VoiceDemoHost stack with `systemctl status voice`, `docker stats --no-stream voice-demo` or `journalctl -u voice --since '15 min ago'`. Avoid exporting logs or credentials.
 
 ## Ship an update to the same host
 

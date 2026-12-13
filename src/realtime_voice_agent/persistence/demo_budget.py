@@ -63,6 +63,10 @@ def _availability(
 class DemoBudgetStore(Protocol):
     """Synchronous boundary; callers must execute these methods off the event loop."""
 
+    def global_full(self) -> bool:
+        """Read the rolling global cap without charging or identifying a caller."""
+        ...
+
     def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
         """Read availability without consuming an admission."""
         ...
@@ -114,6 +118,10 @@ class DynamoDemoBudgetStore:
             except BotoCoreError as error:
                 raise DemoBudgetError("DEMO_BUDGET_CLIENT_FAILED") from error
         self._client: Any = client
+
+    def global_full(self) -> bool:
+        _, entries = self._read()
+        return len(entries) >= self._config.budget_max_calls
 
     def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
         self._validate_key(call_key)
@@ -220,6 +228,12 @@ class InMemoryDemoBudgetStore:
         self._clock = clock
         self._entries: dict[str, _Admission] = {}
         self._lock = threading.Lock()
+
+    def global_full(self) -> bool:
+        with self._lock:
+            cutoff = self._clock() - self._window
+            count = sum(entry.timestamp > cutoff for entry in self._entries.values())
+            return count >= self._config.budget_max_calls
 
     def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
         with self._lock:

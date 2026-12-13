@@ -370,6 +370,12 @@ Alarm actions are disabled because notification targets and thresholds are deplo
 
 Readiness does not invoke Nova and does not create or mutate resources.
 
+## Public demo status
+
+The Pages site reads `GET /demo-status` while visible. The endpoint is available only in demo mode. It checks live reservations and leases, reads the global ledger without charging it, then verifies readiness and the configured menu. The worker coalesces concurrent requests and caches results for up to 15 seconds. Successful menu admission invalidates the cached budget check. Busy slots take precedence. An unverified state displays as unknown. The public status cannot predict an individual caller’s eligibility or reserve a conversation.
+
+After a normal Twilio stop, the worker counts conversations with sustained inbound audio, both speakers’ final turns and outbound model audio. It keeps only the time to first model audio and the number of interruption clears sent for the most recent 100 qualifying conversations. The public summary shows their median latency and total clears after five conversations. These counters are independent of transcript retention and reset on worker restart. No identity, raw sample, persona, phone number or transcript is included in the response.
+
 ## Cleanup semantics
 
 Cleanup may be triggered by a Twilio stop event, socket close, Nova failure, queue overflow, cancellation, or process shutdown. `CallSession.close()` serializes cleanup with a lock and tolerates repeated calls.

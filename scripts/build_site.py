@@ -12,12 +12,12 @@ _ROOT = Path(__file__).resolve().parents[1]
 def build_site(source: Path, destination: Path) -> None:
     """Keep cached HTML usable while giving changed assets fresh cache keys."""
     html = (source / "index.html").read_text(encoding="utf-8")
-    for name in ("styles.css", "favicon.svg"):
+    for name, attr in (("styles.css", "href"), ("favicon.svg", "href"), ("demo.js", "src")):
         version = hashlib.sha256((source / name).read_bytes()).hexdigest()[:16]
-        reference = f'href="./{name}"'
+        reference = f'{attr}="./{name}"'
         if html.count(reference) != 1:
             raise ValueError(f"Expected exactly one reference to {name}")
-        html = html.replace(reference, f'href="./{name}?v={version}"')
+        html = html.replace(reference, f'{attr}="./{name}?v={version}"')
 
     shutil.copytree(source, destination, dirs_exist_ok=True)
     (destination / "index.html").write_text(html, encoding="utf-8")

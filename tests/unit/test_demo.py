@@ -69,6 +69,67 @@ async def test_per_caller_rate_limit_uses_a_rolling_window() -> None:
 
 
 @pytest.mark.asyncio
+async def test_public_status_ignores_caller_caps_and_tracks_media_capacity() -> None:
+    clock = FakeClock()
+    config = _config(global_concurrency_limit=1, budget_max_calls_per_caller=1)
+    ledger = InMemoryDemoBudgetStore(config, clock=clock)
+    controller = DemoAdmissionController(config, budget_store=ledger, clock=clock)
+
+    assert await controller.availability() == "available"
+    assert await controller.admit_entry(caller_key="one", call_key="menu") is None
+    assert await controller.availability() == "available"
+    first = await controller.reserve(call_key="menu", persona_id="travel", persona_version=1)
+    assert isinstance(first, DemoReservation)
+    assert controller.busy()
+    assert await controller.availability() == "busy"
+    clock.advance(config.reservation_ttl_seconds)
+    assert not controller.busy()
+    assert await controller.availability() == "available"
+    assert await controller.claim(first.token, call_key="menu") is None
+
+    assert await controller.admit_entry(caller_key="two", call_key="call") is None
+    second = await controller.reserve(call_key="call", persona_id="travel", persona_version=1)
+    assert isinstance(second, DemoReservation)
+    lease = await controller.claim(second.token, call_key="call")
+    assert lease is not None
+    assert await controller.availability() == "busy"
+    clock.advance(config.max_call_duration_seconds)
+    assert controller.busy()
+    await controller.release(lease)
+    assert await controller.availability() == "available"
+
+
+@pytest.mark.parametrize("reserve", [False, True])
+@pytest.mark.asyncio
+async def test_public_read_yields_to_admission_and_rechecks_capacity(reserve: bool) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    loop_thread = threading.get_ident()
+
+    class SlowSnapshot(InMemoryDemoBudgetStore):
+        def global_full(self) -> bool:
+            assert threading.get_ident() != loop_thread
+            result = super().global_full()
+            started.set()
+            assert release.wait(timeout=3)
+            return result
+
+    config = _config(global_concurrency_limit=1, budget_max_calls=1)
+    controller = DemoAdmissionController(config, budget_store=SlowSnapshot(config))
+    read = asyncio.create_task(controller.availability())
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        async with asyncio.timeout(1):
+            assert await controller.admit_entry(caller_key="one", call_key="menu") is None
+            if reserve:
+                slot = await controller.reserve(call_key="menu", persona_id="a", persona_version=1)
+                assert isinstance(slot, DemoReservation)
+    finally:
+        release.set()
+    assert await read == ("busy" if reserve else "daily_limit")
+
+
+@pytest.mark.asyncio
 async def test_pending_reservation_enforces_capacity_and_expires() -> None:
     clock = FakeClock()
     controller = DemoAdmissionController(
@@ -214,6 +275,9 @@ async def test_ledger_errors_fail_closed_and_run_off_event_loop() -> None:
     loop_thread = threading.get_ident()
 
     class FailedLedger:
+        def global_full(self) -> bool:
+            raise DemoBudgetError("unavailable")
+
         def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
             assert threading.get_ident() != loop_thread
             raise DemoBudgetError("unavailable")
@@ -321,6 +385,9 @@ async def test_stalled_ledger_does_not_extend_original_menu_deadline() -> None:
     release = threading.Event()
 
     class BlockedLedger:
+        def global_full(self) -> bool:
+            pytest.fail("Webhook admission must use the caller-specific check")
+
         def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
             release.wait(timeout=2)
             return BudgetAvailability.AVAILABLE

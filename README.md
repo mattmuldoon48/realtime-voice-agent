@@ -4,9 +4,13 @@ This Python service connects an inbound Twilio call to Amazon Nova 2 Sonic. Call
 
 **Live project page:** [mattmuldoon48.github.io/realtime-voice-agent](https://mattmuldoon48.github.io/realtime-voice-agent/)
 
-The dependency-free landing page lives in `site/` and deploys to GitHub Pages when site changes are pushed to `main`. An SVG conversation circuit illustrates the shared audio pipeline, a native radio selector previews each persona, and expandable architecture nodes explain component boundaries without JavaScript. Illustrative circuit motion loops continuously, including across persona changes, and is disabled for reduced-motion preferences; the page does not display live call telemetry.
+The [landing page](site/) deploys to GitHub Pages when site changes reach `main`. The animated circuit previews the route selected by the visitor. The phone keypad chooses the actual persona. The diagram is illustrative and respects reduced motion. The phone links, native persona selector, architecture details and simulated benchmark work even with JavaScript disabled.
 
-Before publishing, `python scripts/build_site.py` packages the page into `dist/site/` and gives the stylesheet and favicon content-based version URLs. GitHub Pages deploys that directory so returning visitors do not combine new HTML with an older cached stylesheet. Preview the deployment artifact with `python -m http.server 4174 --directory dist/site`.
+A small local script checks [demo capacity](https://di4n2g21j73ul.cloudfront.net/demo-status) every 30 seconds while the page is visible. Available means the service passed its dependency and menu checks, has a free call slot and has room in the rolling global allowance. The check makes no reservation. Individual caller limits and phone carrier connectivity are outside its scope. Read failures show an unknown state.
+
+**Performance measurements.** The static benchmark covers three signed synthetic WebSocket streams on December 12, 2026. First incoming audio reached the test client 854, 878 and 868 ms after stream start (median 868 ms). The test used silence and skipped the telephone network. The live counters are separate. They count cleanly stopped demo streams with sustained caller audio, final turns from both participants and outbound model audio. After five qualifying conversations, the page shows the median time from server session creation to first model audio and the number of playback clear commands sent to Twilio for interruptions. These measure server behavior, excluding dialing and menu time. The count covers this worker's lifetime. Timing and clear totals cover its latest 100 qualifying conversations. Restarting the worker clears these anonymous counters but preserves admission limits in DynamoDB.
+
+Run `python scripts/build_site.py` to package the page and version the stylesheet, script and favicon by content. Preview with `python -m http.server 4174 --directory dist/site`. The production status endpoint permits browser reads only from the portfolio origin. Use a local test response for live states in a preview.
 
 ## What it demonstrates
 

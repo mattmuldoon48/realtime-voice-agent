@@ -146,6 +146,88 @@ def test_ready_returns_safe_503_without_sensitive_dependency_details() -> None:
     assert set(response.json()) == {"status", "error_code"}
 
 
+def test_demo_status_is_disabled_outside_demo_mode() -> None:
+    readiness = FakeReadiness(ReadinessResult.ready())
+    with TestClient(create_app(_settings(), readiness_checker=readiness)) as client:
+        response = client.get("/demo-status")
+    assert response.status_code == 404
+    assert "access-control-allow-origin" not in response.headers
+    assert readiness.calls == 0
+
+
+def test_public_status_is_anonymous_read_only_and_reflects_last_menu_charge() -> None:
+    store = _demo_store()
+    readiness = FakeReadiness(ReadinessResult.ready())
+    origin = "https://mattmuldoon48.github.io"
+    settings = _settings(demo_mode_enabled=True, demo_budget_max_calls=1)
+    form = {"CallSid": "CA" + "7" * 32, "From": "+15555550107"}
+    with TestClient(
+        create_app(settings, persistence_store=store, readiness_checker=readiness)
+    ) as client:
+        for caller_origin in (origin, "https://example.org"):
+            response = client.get("/demo-status", headers={"Origin": caller_origin})
+            assert response.status_code == 200
+            assert response.headers["access-control-allow-origin"] == origin
+            assert "access-control-allow-credentials" not in response.headers
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == {
+                "availability": "available",
+                "metrics": {
+                    "completed": 0,
+                    "sample_size": 0,
+                    "minimum_samples": 5,
+                    "median_first_audio_ms": None,
+                    "playback_clears": None,
+                },
+            }
+        assert "<Gather" in _signed_post(client, "/voice", form).text
+        assert client.get("/demo-status").json() == {
+            "availability": "daily_limit",
+            "metrics": response.json()["metrics"],
+        }
+        assert readiness.calls == 1
+        assert store.sessions == []
+
+
+def test_demo_status_busy_reservation_overrides_cached_availability() -> None:
+    settings = _settings(demo_mode_enabled=True, demo_global_concurrency_limit=1)
+    readiness = FakeReadiness(ReadinessResult.ready())
+    form = {"CallSid": "CA" + "7" * 32, "From": "+15555550107"}
+    with TestClient(
+        create_app(settings, persistence_store=_demo_store(), readiness_checker=readiness)
+    ) as client:
+        assert "<Gather" in _signed_post(client, "/voice", form).text
+        assert client.get("/demo-status").json()["availability"] == "available"
+        selection = _signed_post(client, "/select-persona", {**form, "Digits": "1"})
+        assert "<Connect" in selection.text
+        assert client.get("/demo-status").json()["availability"] == "busy"
+    assert readiness.calls == 1
+
+
+@pytest.mark.parametrize("failure", ["readiness", "missing_persona"])
+def test_demo_status_hides_dependency_failures(failure: str) -> None:
+    store = _demo_store()
+    if failure == "missing_persona":
+        del store.personas["history-guide"]
+        readiness = FakeReadiness(ReadinessResult.ready())
+    else:
+        readiness = FakeReadiness(ReadinessResult.unavailable(ReadinessErrorCode.TABLE_MISSING))
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True), persistence_store=store, readiness_checker=readiness
+        )
+    ) as client:
+        for _ in range(2):
+            response = client.get("/demo-status")
+            assert response.status_code == 200
+            assert set(response.json()) == {"availability", "metrics"}
+            assert response.json()["availability"] == "unknown"
+            assert "TABLE_MISSING" not in response.text
+            assert "history-guide" not in response.text
+    assert readiness.calls == 1
+    assert store.persona_reads == (4 if failure == "missing_persona" else 0)
+
+
 def test_cloudwatch_telemetry_follows_application_lifespan() -> None:
     telemetry = FakeTelemetry()
     app = create_app(
@@ -225,6 +307,85 @@ def test_demo_voice_menu_speaks_disclaimer_and_configured_persona_names() -> Non
     assert "/select-persona" in response.text
     assert "<Connect>" not in response.text
     assert call_form["From"] not in response.text
+
+
+@pytest.mark.parametrize("scenario", ["conversation", "silent", "no_caller", "no_agent", "failed"])
+def test_public_metrics_include_only_completed_two_way_audio(scenario: str) -> None:
+    events: list[NovaServerEvent] = [OutputAudio(pcm16le_24khz=b"\x01\x00" * 480)]
+    if scenario != "no_caller":
+        events.append(FinalTranscript(TranscriptSpeaker.CALLER, "Private question", "turn1"))
+    if scenario != "no_agent":
+        events.append(FinalTranscript(TranscriptSpeaker.AGENT, "Private response", "turn2"))
+    events.extend(
+        (
+            InterruptionStarted(source_event_id="barge-in"),
+            InterruptionStarted(source_event_id="barge-in"),
+            OutputAudio(pcm16le_24khz=b"\x02\x00" * 480),
+            CompletionEnded(),
+        )
+    )
+    store = _demo_store()
+    sample = b"\x00\x00" if scenario == "silent" else b"\x00\x10"
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True, demo_global_concurrency_limit=1),
+            persistence_store=store,
+            readiness_checker=FakeReadiness(ReadinessResult.ready()),
+            nova_transport_factory=lambda _: FakeNovaTransport(output_events=tuple(events)),
+        )
+    ) as client:
+        # Five independent qualifying calls unlock the actual published values.
+        for digit in range(5 if scenario == "conversation" else 1):
+            form = {"CallSid": "CA" + str(digit) * 32, "From": f"+1555555010{digit}"}
+            token = _reserve_demo_call(client, call_form=form, digit="3")
+            with client.websocket_connect("/media", headers=_valid_media_headers()) as websocket:
+                websocket.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+                websocket.send_json(
+                    _start_message(
+                        stream_digit=str(digit),
+                        custom_parameters={"demoReservation": token},
+                        call_sid=form["CallSid"],
+                    )
+                )
+                websocket.send_json(
+                    {
+                        "event": "media",
+                        "sequenceNumber": "2",
+                        "media": {
+                            "chunk": "1",
+                            "timestamp": "0",
+                            "payload": encode_twilio_mulaw_payload(sample * 960),
+                        },
+                    }
+                )
+                received: list[str] = []
+                while not received or received[-1] != "mark":
+                    received.append(websocket.receive_json()["event"])
+                assert received.count("clear") == 1
+                assert "media" in received
+                assert client.get("/demo-status").json()["availability"] == "busy"
+                end = "invalid" if scenario == "failed" else "stop"
+                websocket.send_json({"event": end, "sequenceNumber": "3"})
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    websocket.receive_json()
+                assert closed.value.code == (1003 if scenario == "failed" else 1000)
+
+        response = client.get("/demo-status")
+        assert response.json()["availability"] == "available"
+        assert "Private" not in response.text
+        assert form["CallSid"] not in response.text
+        assert form["From"] not in response.text
+        assert token not in response.text
+        assert not store.turns
+        metrics = response.json()["metrics"]
+        if scenario == "conversation":
+            assert metrics["completed"] == metrics["sample_size"] == 5
+            assert metrics["playback_clears"] == 5
+            assert metrics["median_first_audio_ms"] >= 0
+        else:
+            assert metrics["completed"] == metrics["sample_size"] == 0
+            assert metrics["playback_clears"] is None
+            assert metrics["median_first_audio_ms"] is None
 
 
 def test_demo_selection_rejects_invalid_signature() -> None:
@@ -498,7 +659,7 @@ def test_public_api_has_no_outbound_call_route() -> None:
     with TestClient(create_app(_settings())) as client:
         paths = client.get("/openapi.json").json()["paths"]
 
-    assert set(paths) == {"/health", "/ready", "/voice", "/select-persona"}
+    assert set(paths) == {"/health", "/ready", "/demo-status", "/voice", "/select-persona"}
 
 
 @pytest.mark.parametrize(
@@ -1241,6 +1402,9 @@ def test_failed_menu_setup_is_timed_out_and_cannot_be_reopened(
 
 def test_budget_failure_returns_hangup_before_persona_or_nova_access() -> None:
     class FailedBudget:
+        def global_full(self) -> bool:
+            raise DemoBudgetError("unavailable")
+
         def check(self, call_key: str, *, caller_key: str) -> BudgetAvailability:
             raise DemoBudgetError("unavailable")
 
@@ -1253,8 +1417,12 @@ def test_budget_failure_returns_hangup_before_persona_or_nova_access() -> None:
             _settings(demo_mode_enabled=True),
             persistence_store=store,
             demo_budget_store=FailedBudget(),
+            readiness_checker=FakeReadiness(ReadinessResult.ready()),
         )
     ) as client:
+        status = client.get("/demo-status")
+        assert status.json()["availability"] == "unknown"
+        assert "unavailable" not in status.text
         rejected = _signed_post(client, "/voice", {"CallSid": "CA" + "8" * 32})
     assert "<Hangup" in rejected.text
     assert store.persona_reads == 0

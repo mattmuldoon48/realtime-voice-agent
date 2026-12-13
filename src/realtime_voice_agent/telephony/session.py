@@ -24,6 +24,7 @@ from realtime_voice_agent.audio.codecs import (
     encode_twilio_mulaw_payload,
 )
 from realtime_voice_agent.config import NOVA_INPUT_SAMPLE_RATE, NOVA_OUTPUT_SAMPLE_RATE
+from realtime_voice_agent.demo_status import ConversationSample
 from realtime_voice_agent.nova.events import (
     CompletionEnded,
     ContinuationFailed,
@@ -329,6 +330,9 @@ class CallSession:
         self._outbound_media_frames = 0
         self._outbound_mulaw_bytes = 0
         self._model_outbound_frames_sent = 0
+        self._first_audio_ms: int | None = None
+        self._clears_sent = 0
+        self._heard_caller = False
         self._malformed_media_frames = 0
         self._caller_turns = 0
         self._agent_turns = 0
@@ -397,6 +401,19 @@ class CallSession:
             persona=self._persona,
         )
 
+    def completed_conversation(self) -> ConversationSample | None:
+        """Exclude menu hangups, greeting-only streams, timeouts and failed calls."""
+        if (
+            self._state is not CallSessionState.COMPLETED
+            or not self._heard_caller
+            or not self._caller_turns
+            or not self._agent_turns
+            or not self._model_outbound_frames_sent
+            or self._first_audio_ms is None
+        ):
+            return None
+        return ConversationSample(self._first_audio_ms, self._clears_sent)
+
     async def wait_for_failure(self) -> None:
         """Raise when a background call task reaches a terminal failure."""
         await self._failure_event.wait()
@@ -436,6 +453,7 @@ class CallSession:
                 "Outbound command does not match the active stream",
             )
         if isinstance(message, TwilioClearCommand):
+            self._clears_sent += 1
             self._logger.info(
                 "twilio_playback_clear_sent",
                 playback_generation=message.generation,
@@ -716,6 +734,7 @@ class CallSession:
             if audioop.rms(pcm16_8khz, 2) >= 500:
                 self._voiced_seconds += len(pcm16_8khz) / (2 * TWILIO_SAMPLE_RATE)
                 if self._voiced_seconds >= 0.1:
+                    self._heard_caller = True
                     self._record_caller_activity()
             else:
                 self._voiced_seconds = 0.0
@@ -825,11 +844,10 @@ class CallSession:
                         "nova_first_response_audio_received",
                         pcm16_bytes=len(event.pcm16le_24khz),
                     )
-                    self._call_metrics.call_start_to_first_audio(
-                        elapsed_ms=int(
-                            (self._timestamp() - self._started_at).total_seconds() * 1_000
-                        )
+                    self._first_audio_ms = max(
+                        0, int((self._timestamp() - self._started_at).total_seconds() * 1_000)
                     )
+                    self._call_metrics.call_start_to_first_audio(elapsed_ms=self._first_audio_ms)
                 self._generation_has_audio = True
                 self._record_assistant_activity()
                 self._enqueue_outbound(

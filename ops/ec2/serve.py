@@ -46,9 +46,9 @@ def main() -> None:
         store_phone_numbers=False,
         cloudwatch_enabled=False,
     )
-    # Expose just the five application endpoints, without the interactive API docs.
+    # Expose just the application endpoints, without the interactive API docs.
     application = create_app(settings)
-    allowed = {"/voice", "/media", "/select-persona", "/health", "/ready"}
+    allowed = {"/voice", "/media", "/select-persona", "/health", "/ready", "/demo-status"}
     application.router.routes[:] = [
         route for route in application.router.routes if getattr(route, "path", "") in allowed
     ]

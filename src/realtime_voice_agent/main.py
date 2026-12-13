@@ -31,6 +31,7 @@ from realtime_voice_agent.demo import (
     DemoRejectionReason,
     keyed_demo_identifier,
 )
+from realtime_voice_agent.demo_status import DemoStatus
 from realtime_voice_agent.nova.aws_transport import AwsNovaSonicTransport
 from realtime_voice_agent.nova.continuation import ContinuingNovaSonicTransport
 from realtime_voice_agent.nova.transport import NovaSonicTransport
@@ -165,6 +166,7 @@ def create_app(
         app.state.telemetry = runtime_telemetry
         app.state.demo_config = demo_config
         app.state.demo_admission = admission
+        app.state.demo_status = DemoStatus()
         app.state.logger = get_logger(service=config.service_name).bind(environment=config.app_env)
         try:
             yield
@@ -195,6 +197,28 @@ def create_app(
         return JSONResponse(
             status_code=200 if result.is_ready else 503,
             content=result.to_document(),
+        )
+
+    async def demo_ready() -> bool:
+        checker = await _app_readiness_checker(app)
+        if not (await checker.check()).is_ready:
+            return False
+        # The menu also requires each of the four configured personas.
+        await _load_demo_persona_options(app)
+        return True
+
+    @app.get("/demo-status")
+    async def demo_status() -> JSONResponse:
+        if not _app_demo_config(app).enabled:
+            raise HTTPException(status_code=404, detail="Not found")
+        status = _app_demo_status(app)
+        capacity = await status.capacity(_app_demo_admission(app), demo_ready)
+        return JSONResponse(
+            content={"availability": capacity, "metrics": status.metrics()},
+            headers={
+                "Access-Control-Allow-Origin": "https://mattmuldoon48.github.io",
+                "Cache-Control": "no-store",
+            },
         )
 
     @app.post("/voice")
@@ -241,6 +265,7 @@ def create_app(
                     return _demo_rejection_response(
                         rate_limited=rejection is DemoRejectionReason.RATE_LIMIT
                     )
+                _app_demo_status(app).invalidate()
                 async with asyncio.timeout(admission.menu_remaining(call_key)):
                     persona_options = await _load_demo_persona_options(app)
             if admission.menu_remaining(call_key) <= 0:
@@ -529,6 +554,8 @@ def create_app(
                     logger=_app_logger(app),
                 )
             await _close_call_session(session)
+            if lease is not None and (sample := session.completed_conversation()) is not None:
+                _app_demo_status(app).record(sample)
         return close_code
 
     return app
@@ -659,6 +686,10 @@ def _app_config(app: FastAPI) -> TwilioRuntimeConfig:
 
 def _app_demo_config(app: FastAPI) -> DemoRuntimeConfig:
     return cast(DemoRuntimeConfig, app.state.demo_config)
+
+
+def _app_demo_status(app: FastAPI) -> DemoStatus:
+    return cast(DemoStatus, app.state.demo_status)
 
 
 def _app_demo_admission(app: FastAPI) -> DemoAdmissionController:

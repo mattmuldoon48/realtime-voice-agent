@@ -17,6 +17,13 @@ _REQUIRED_IDS = {
     "architecture",
     "engineering",
     "stack",
+    "preview",
+    "performance",
+    "completed",
+    "first-audio",
+    "clears",
+    "sample-note",
+    "refresh-note",
 }
 _REQUIRED_TEXT = (
     "Real-Time AI Voice Agent",
@@ -44,7 +51,7 @@ class _PageAudit(HTMLParser):
         self.duplicate_ids: set[str] = set()
         self.links: list[dict[str, str]] = []
         self.heading_ones = 0
-        self.scripts = 0
+        self.scripts: list[dict[str, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = {name: value or "" for name, value in attrs}
@@ -58,7 +65,7 @@ class _PageAudit(HTMLParser):
         elif tag == "h1":
             self.heading_ones += 1
         elif tag == "script":
-            self.scripts += 1
+            self.scripts.append(attributes)
 
 
 def _fail(message: str) -> None:
@@ -72,6 +79,7 @@ def main() -> None:
         index_path,
         css_path,
         _SITE / "favicon.svg",
+        _SITE / "demo.js",
     )
     for required_file in required_files:
         if not required_file.is_file():
@@ -90,8 +98,14 @@ def main() -> None:
         _fail(f"missing sections: {sorted(missing_ids)}")
     if parser.heading_ones != 1:
         _fail(f"expected one h1, found {parser.heading_ones}")
-    if parser.scripts:
-        _fail("JavaScript is not required for this static page")
+    if parser.scripts != [{"src": "./demo.js", "defer": ""}]:
+        _fail("expected only the deferred local demo script")
+    routes = [link["data-persona"] for link in parser.links if "data-persona" in link]
+    if routes != ["care", "finance", "travel", "history"]:
+        _fail("expected four persona preview links in keypad order")
+    for route in routes:
+        if not {f"persona-{route}", f"detail-{route}"}.issubset(parser.ids):
+            _fail(f"missing selector or detail for {route}")
 
     internal_targets = {
         link["href"].removeprefix("#")
@@ -128,13 +142,14 @@ def main() -> None:
         "prefers-reduced-motion: reduce" not in css or "animation: none" not in css
     ):
         _fail("CSS motion must provide a reduced-motion override")
-    if len(html.encode()) > 40_000 or len(css.encode()) > 35_000:
+    js_size = (_SITE / "demo.js").stat().st_size
+    if len(html.encode()) > 40_000 or len(css.encode()) > 42_000 or js_size > 6_000:
         _fail("static page exceeds the size budget")
 
     print(
         "site check passed: "
         f"{len(parser.ids)} IDs, {len(parser.links)} links, "
-        f"{len(html.encode()) + len(css.encode())} HTML/CSS bytes"
+        f"{len(html.encode()) + len(css.encode())} HTML/CSS bytes, {js_size} JS bytes"
     )
 
 

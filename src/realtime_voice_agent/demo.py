@@ -11,9 +11,14 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal
 
 from realtime_voice_agent.config import DemoRuntimeConfig
-from realtime_voice_agent.persistence.demo_budget import BudgetAvailability, DemoBudgetStore
+from realtime_voice_agent.persistence.demo_budget import (
+    BudgetAvailability,
+    DemoBudgetError,
+    DemoBudgetStore,
+)
 
 type Clock = Callable[[], float]
 type TokenFactory = Callable[[], str]
@@ -87,10 +92,32 @@ class DemoAdmissionController:
         self._clock = clock or time.monotonic
         self._token_factory = token_factory or (lambda: secrets.token_urlsafe(24))
         self._lock = asyncio.Lock()
+        self._budget_epoch = 0
         self._caller_attempts: dict[str, deque[float]] = {}
         self._entries: dict[str, _Entry] = {}
         self._pending: dict[str, _PendingReservation] = {}
         self._active: dict[str, DemoCallLease] = {}
+
+    def busy(self) -> bool:
+        """Read local capacity on the event loop without pruning or claiming slots."""
+        return self._at_capacity(self._clock())
+
+    async def availability(self) -> Literal["available", "busy", "daily_limit"]:
+        """Snapshot public capacity without taking a slot or checking a caller."""
+        # Never hold the admission lock during a public ledger read. If a menu
+        # charged the budget concurrently, retry once instead of using stale data.
+        for _ in range(2):
+            async with self._lock:
+                if self.busy():
+                    return "busy"
+                epoch = self._budget_epoch
+            full = await asyncio.to_thread(self._budget.global_full)
+            async with self._lock:
+                if self.busy():
+                    return "busy"
+                if epoch == self._budget_epoch:
+                    return "daily_limit" if full else "available"
+        raise DemoBudgetError("DEMO_BUDGET_CONTENTION")
 
     async def admit_entry(
         self,
@@ -112,7 +139,7 @@ class DemoAdmissionController:
             if len(attempts) >= self._config.rate_limit_max_calls:
                 return DemoRejectionReason.RATE_LIMIT
             attempts.append(now)
-            if self._at_capacity():
+            if self._at_capacity(now):
                 return DemoRejectionReason.CAPACITY
             entry = _Entry(
                 caller_key=caller_key,
@@ -141,6 +168,7 @@ class DemoAdmissionController:
                         if availability is BudgetAvailability.CALLER_FULL:
                             return DemoRejectionReason.RATE_LIMIT
                         return DemoRejectionReason.BUDGET
+                    self._budget_epoch += 1
                     admitted = await asyncio.to_thread(
                         self._budget.admit, call_key, caller_key=caller_key
                     )
@@ -231,7 +259,7 @@ class DemoAdmissionController:
             if self.menu_remaining(call_key) <= 0:
                 entry.failed = True
                 return DemoRejectionReason.INVALID_ENTRY
-            if self._at_capacity():
+            if self._at_capacity(now):
                 entry.failed = True
                 return DemoRejectionReason.CAPACITY
             token = self._new_unique_token()
@@ -268,8 +296,10 @@ class DemoAdmissionController:
         async with self._lock:
             self._active.pop(lease.token, None)
 
-    def _at_capacity(self) -> bool:
-        return len(self._pending) + len(self._active) >= self._config.global_concurrency_limit
+    def _at_capacity(self, now: float) -> bool:
+        # A claimed lease occupies its slot through teardown, until release().
+        pending = sum(reservation.expires_at > now for reservation in self._pending.values())
+        return pending + len(self._active) >= self._config.global_concurrency_limit
 
     def _cleanup(self, now: float) -> None:
         rate_cutoff = now - self._config.rate_limit_window_seconds

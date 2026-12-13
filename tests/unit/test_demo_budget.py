@@ -140,6 +140,27 @@ def test_concurrent_same_identifier_is_idempotent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_public_status_reads_durable_rolling_budget_without_writes() -> None:
+    client = AtomicLedgerClient()
+    now = [1_000.0]
+    store = _store(client, clock=lambda: now[0])
+    config = AppSettings(_env_file=None, demo_budget_max_calls=1).to_demo_runtime_config()
+    controller = DemoAdmissionController(config, budget_store=store)
+    assert await controller.availability() == "available"
+    assert client.write_count == 0
+    assert await controller.admit_entry(caller_key="b" * 64, call_key="a" * 64) is None
+    snapshot = copy.deepcopy(client.item)
+    assert await controller.availability() == "daily_limit"
+    now[0] += 60
+    assert await controller.availability() == "available"
+    client.fail_reads = True
+    with pytest.raises(DemoBudgetError, match="READ_FAILED"):
+        await controller.availability()
+    assert client.write_count == 1
+    assert client.item == snapshot
+
+
+@pytest.mark.asyncio
 async def test_restart_uses_same_durable_budget_and_cannot_reopen_old_call() -> None:
     client = AtomicLedgerClient()
     config = AppSettings(_env_file=None, demo_budget_max_calls=1).to_demo_runtime_config()

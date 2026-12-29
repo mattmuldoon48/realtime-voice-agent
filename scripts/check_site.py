@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 from html import unescape
 from html.parser import HTMLParser
+from itertools import product
 from pathlib import Path
+from statistics import median
 
 _ROOT = Path(__file__).resolve().parents[1]
 _SITE = _ROOT / "site"
@@ -24,6 +28,7 @@ _REQUIRED_IDS = {
     "clears",
     "sample-note",
     "refresh-note",
+    "offline-checks",
 }
 _REQUIRED_TEXT = (
     "Real-Time AI Voice Agent",
@@ -72,6 +77,93 @@ def _fail(message: str) -> None:
     raise SystemExit(f"site check failed: {message}")
 
 
+def _unique_fields(fields: list[tuple[str, object]]) -> dict[str, object]:
+    # Pages publishes the source JSON verbatim. A normal parse hides earlier duplicate values.
+    result = dict(fields)
+    if len(result) != len(fields):
+        _fail("duplicate field in offline report")
+    return result
+
+
+def _check_summary(summary: dict, samples: list[dict]) -> None:
+    # The standalone Pages workflow runs without any evaluator dependencies.
+    # Recompute each public field so extra data cannot hide inside timing distributions.
+    expected = {"scenarios": len(samples), "passed": len(samples), "failed": 0, "timeouts": 0}
+    for key in ("greeting_ms", "reply_ms", "clear_ms"):
+        values = sorted(row[key] for row in samples if row[key] is not None)
+        expected[key] = {
+            "n": len(values),
+            "median": round(median(values), 4) if values else None,
+            "p95": values[math.ceil(0.95 * len(values)) - 1] if values else None,
+        }
+    if summary != expected:
+        _fail("offline summary does not match the samples")
+
+
+def check_evaluation(report: dict, html: str) -> None:
+    """The static page describes one specific offline run. Reject partial or mixed data."""
+    catalog = json.loads((_ROOT / "config/personas.example.json").read_text(encoding="utf-8"))
+    personas = {p["persona_id"] for p in catalog["personas"]}
+    scenarios = {"single", "follow_up", "interrupt", "silence", "menu_retry", "disconnect"}
+    expected = set(product(personas, scenarios, range(1, 11)))
+    header = {
+        "schema_version": 1,
+        "version": "2.3.0",
+        "mode": "in_process_scripted",
+        "repeats": 10,
+        "deadline_seconds": 3.0,
+    }
+    if set(report) != set(header) | {"samples", "overall", "by_persona", "by_scenario"} or any(
+        type(report[k]) is not type(v) or report[k] != v for k, v in header.items()
+    ):
+        _fail("unexpected offline report format")
+    for row in report["samples"]:
+        if set(row) != {
+            "persona",
+            "scenario",
+            "repetition",
+            "failure",
+            "greeting_ms",
+            "reply_ms",
+            "clear_ms",
+        }:
+            _fail("unexpected offline sample fields")
+        key = (row["persona"], row["scenario"], row["repetition"])
+        if type(row["repetition"]) is not int or key not in expected or row["failure"] is not None:
+            _fail("unexpected, duplicate or failed offline sample")
+        expected.remove(key)
+        for metric, required in (
+            ("greeting_ms", True),
+            ("reply_ms", key[1] != "silence"),
+            ("clear_ms", key[1] == "interrupt"),
+        ):
+            value = row[metric]
+            if required:
+                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                    _fail(f"invalid {metric} timing")
+            elif value is not None:
+                _fail(f"unexpected {metric} timing")
+    if expected or len(personas) != 4:
+        _fail("incomplete offline matrix")
+    samples = report["samples"]
+    _check_summary(report["overall"], samples)
+    for key, labels in (("persona", personas), ("scenario", scenarios)):
+        summaries = report[f"by_{key}"]
+        if set(summaries) != labels:
+            _fail(f"unexpected offline summary labels for {key}")
+        for label in labels:
+            _check_summary(summaries[label], [row for row in samples if row[key] == label])
+    panel = html.partition('id="offline-checks"')[2].partition("</section>")[0]
+    if (
+        report["overall"]["passed"] != 240
+        or "240 / 240" not in panel
+        or panel.count(">40/40<") != 6
+        or "V2.3" not in panel
+        or 'href="./evaluation.json" download' not in panel
+    ):
+        _fail("offline panel does not match the report")
+
+
 def main() -> None:
     index_path = _SITE / "index.html"
     css_path = _SITE / "styles.css"
@@ -80,12 +172,15 @@ def main() -> None:
         css_path,
         _SITE / "favicon.svg",
         _SITE / "demo.js",
+        _SITE / "evaluation.json",
     )
     for required_file in required_files:
         if not required_file.is_file():
             _fail(f"missing {required_file.relative_to(_ROOT)}")
 
     html = index_path.read_text(encoding="utf-8")
+    report = (_SITE / "evaluation.json").read_text(encoding="utf-8")
+    check_evaluation(json.loads(report, object_pairs_hook=_unique_fields), html)
     css = css_path.read_text(encoding="utf-8")
     parser = _PageAudit()
     parser.feed(html)

@@ -505,3 +505,27 @@ h2 > span, h2 em { color: #718070; font-style: normal; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
   .stream-wire::after, .signal-arrow::after { display: none; }
 }
+
+/* Dated offline checks remain separate from the live status poll. */
+.offline-checks { border-top: 1px solid var(--board-line); padding: 23px 28px 25px; }
+.check-intro, .check-links { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+.check-intro { justify-content: space-between; }
+.check-intro h4 { margin: 0 0 3px; font-size: 16px; font-weight: 500; }
+.check-intro strong { font-size: 25px; font-weight: 500; font-variant-numeric: tabular-nums; color: #a3d4b6; }
+.check-intro strong span { font: 12px var(--mono); }
+.offline-checks ul { display: grid; grid-template-columns: repeat(3,1fr); gap: 0 32px; list-style: none; padding: 0; margin: 14px 0; }
+.offline-checks li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--board-line); font-size: 13px; }
+.offline-checks li span { color: #a3d4b6; font: 12px var(--mono); }
+.check-links { font-size: 12px; margin-top: 13px; }
+.check-links span { color: #b5c4b5; margin-right: auto; }
+.check-links a { text-decoration: underline; text-underline-offset: 4px; }
+.check-links a:hover, .check-links a:focus-visible { color: #a3d4b6; }
+@media (max-width: 880px) {
+  .offline-checks { padding: 20px; }
+  .offline-checks ul { grid-template-columns: repeat(2,1fr); gap: 0 24px; }
+}
+@media (max-width: 600px) {
+  .offline-checks ul { grid-template-columns: 1fr; }
+  .check-links span { width: 100%; }
+  .check-links { column-gap: 14px; }
+}

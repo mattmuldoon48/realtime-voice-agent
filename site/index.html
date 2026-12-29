@@ -169,6 +169,29 @@
             <p>The service counts a conversation when it detects caller audio, observes a turn from each side, sends audio back and receives a normal stop from Twilio. Live timing starts when the server creates a session and ends with Nova’s first audio, usually the greeting. It excludes dialing and the menu.</p>
             <p>When a caller interrupts, the service tells Twilio to clear queued audio. We count the clear commands sent. Live figures reset on restart and include no caller details or transcripts.</p>
           </details>
+          <section class="offline-checks" id="offline-checks" aria-labelledby="checks-title">
+            <div class="check-intro">
+              <div>
+                <h4 id="checks-title">Offline call checks</h4>
+                <p>4 personas × 6 scenarios × 10 runs each</p>
+              </div>
+              <strong>240 / 240 <span>passed</span></strong>
+            </div>
+            <ul aria-label="Passed checks by scenario">
+              <li>Single exchange <span>40/40</span></li>
+              <li>Follow-up <span>40/40</span></li>
+              <li>Interruption <span>40/40</span></li>
+              <li>Silence <span>40/40</span></li>
+              <li>Keypad retry <span>40/40</span></li>
+              <li>Disconnect <span>40/40</span></li>
+            </ul>
+            <p>Scripted replies test how the software handles each call. These checks exclude live model quality and phone network latency.</p>
+            <div class="check-links">
+              <span>V2.3 · Dec 29, 2026</span>
+              <a href="./evaluation.json" download>Download results (JSON)</a>
+              <a href="https://github.com/mattmuldoon48/realtime-voice-agent/blob/main/docs/evaluations.md" target="_blank" rel="noreferrer">How to reproduce</a>
+            </div>
+          </section>
         </section>
       </section>
 

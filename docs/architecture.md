@@ -58,7 +58,7 @@ The application is one asynchronous Python process. The boundaries are modules a
 | `nova/continuation.py` | bounded long-call stream rotation and history handoff | Twilio state |
 | `persistence/*` | immutable persistence values, narrow ports, DynamoDB implementation | media processing |
 | `observability/*` | sanitization, bounded publishing, fixed metrics, resource bootstrap | transcript or audio storage |
-| `readiness.py` | bounded read-only AWS, table, TTL, index, and persona checks | liveness, model invocation |
+| `readiness.py` | bounded AWS, table, TTL, index, menu and ledger reads | liveness, model invocation |
 | `admin/cli.py` | local persona/table/transcript operations and persona-catalog import | public HTTP administration |
 | `deployment/*` | optional single-service AWS infrastructure | runtime business logic |
 
@@ -105,7 +105,7 @@ sequenceDiagram
     end
     T->>C: stop or socket close
     C->>N: End input and close stream
-    C->>D: Queue one terminal session update
+    C->>D: Drain accepted writes and conditionally finalize session
     C->>W: Emit exactly-once terminal metrics
 ```
 
@@ -117,7 +117,9 @@ Demo mode adds an inbound-only admission layer before the existing media runtime
 flowchart LR
     Call[One Twilio number] --> Voice[Signed POST /voice]
     Voice --> Gate[Admission controller]
-    Gate -->|allowed| Menu[Spoken disclaimer and DTMF menu]
+    Gate -->|eligible| Prepare[Resolve every menu label]
+    Prepare -->|complete| Charge[Recheck capacity and charge ledger]
+    Charge -->|admitted| Menu[Spoken disclaimer and DTMF menu]
     Menu --> Select[Signed POST /select-persona]
     Select --> Personas[(Versioned persona store)]
     Select --> Reserve[Opaque short-lived reservation]
@@ -126,6 +128,8 @@ flowchart LR
     Validate --> Greeting[Interactive Hello to Nova]
     Greeting --> Runtime[Shared CallSession and Nova runtime]
     Gate -->|rate, capacity, or budget reached| Busy[Short Say and Hangup]
+    Prepare -->|unavailable| Busy
+    Charge -->|rejected| Busy
 ```
 
 `DEMO_PERSONA_CHOICES` maps DTMF digits to persona IDs. Menu labels and the selected prompt, voice, and version are loaded from the existing persona repository. Application code contains no prompt branches. The selection callback places only an opaque reservation token in Twilio's `<Stream><Parameter>`; it does not expose the persona ID or prompt in the media URL.
@@ -150,13 +154,15 @@ The signed `/voice` form supplies `From` and `CallSid`. Both are immediately tra
 | idle warning grace | `DEMO_IDLE_WARNING_SECONDS` | 15 | disconnects without renewed caller activity; warning playback does not restart the grace |
 | transcript content | `DEMO_PERSIST_TRANSCRIPTS` | false | keeps session metadata/turn counts but skips transcript rows |
 
+A signed entry must pass the local rate and capacity limits and a read-only caller-specific ledger check before loading any labels. Menu preparation uses the original entry deadline. Concurrent retries for the same call wait for that preparation. Other callers can still select a persona or release a lease. Capacity is checked again before the conditional ledger write. Selection callbacks cannot see an entry until the charge succeeds. Retries reuse only the digit and label pairs. A valid selection still fetches the current persona and pins its version.
+
 Pending reservations count against concurrency, so simultaneous selection callbacks cannot oversubscribe Nova. A claimed lease remains active until the media route's `finally` block releases it. The duration guard calls the same idempotent `CallSession.close()` path used by disconnect and shutdown.
 
 Admission budget operations use a conditional-update ledger in the sessions table keyed by `demo-budget#<environment>`. Concurrent updates retry within a bounded limit; storage failure rejects admission. Charges happen at initial `/voice`, so abandoned menus consume budget too. Existing calls within a process keep their original deadlines; a call replayed after process restart cannot spend its prior admission again to obtain a new deadline. Caller-rate counters and concurrency leases still require the single-task deployment invariant.
 
 Inactivity detection observes sustained input PCM energy and model interruptions rather than treating silence frames or echoed USER text as caller speech. Assistant playback and marks prevent ordinary responses from triggering a premature check-in. All audio frames still reach Nova; this is a call-lifecycle policy, not silence suppression or a replacement for the model's turn detector. Background noise can extend apparent activity, so the hard application deadline remains the outer cost bound.
 
-Each signed menu webhook has a ten-second processing deadline for admission and persona reads, measured from handler entry. A timeout invalidates the menu entry and returns a spoken rejection. This leaves time for network transit under the [Twilio voice webhook limit](https://www.twilio.com/docs/usage/webhooks/webhooks-connection-overrides). A claimed media slot is released even if setup fails or cleanup is cancelled.
+Each signed menu webhook has a ten-second processing deadline for admission and persona reads, measured from handler entry. A timeout returns a spoken rejection. A late failed callback cannot revoke a simultaneous successful reservation. This leaves time for network transit under the [Twilio voice webhook limit](https://www.twilio.com/docs/usage/webhooks/webhooks-connection-overrides). A claimed media slot is released even if setup fails or cleanup is cancelled.
 
 Menu responses request callbacks even for no input and clip the gather wait to the remaining menu allowance. The application rejects expired callbacks and claims, bounds async setup, and disconnects active media at the original deadline. Remote Twilio speech playback, network delivery, and bounded cleanup may finish later; no outbound Twilio call-control watchdog is used, so the deadline is not an exact billed-PSTN-duration guarantee.
 
@@ -239,6 +245,12 @@ DynamoDB and CloudWatch clients are synchronous. Calls are dispatched from backg
 
 Persistence retries use bounded attempts and delay. Telemetry retries are also bounded, but telemetry failure is intentionally non-fatal to a call. Persistence failure is call-relevant because it compromises the recorded lifecycle/transcript contract.
 
+## Telephone audio and playback
+
+The 24 kHz model output goes through a stateful 121-tap low-pass filter before 3:1 decimation. It uses a Hann window and a 3.7 kHz cutoff. The 60-sample group delay is 2.5 ms. The converter keeps the sample phase and recent PCM across packet boundaries and clears that state on completion or interruption. The last 2.5 ms of filter tail is discarded at each reset to keep the wire duration unchanged. The inbound 8 to 16 kHz path is unchanged.
+
+The session estimates playback time using queued and delivered μ-law bytes at 8,000 bytes per second. A mark can confirm playback early. If a mark or completion goes missing, the estimate plus a 250 ms allowance bounds the wait before the usual idle timer. A later mark covers earlier audio. An interruption resets the estimate, and acknowledgements from a cleared response cannot extend it. The warning keeps its original grace period.
+
 ## Interruption and outbound ordering
 
 Nova interruption events advance a monotonically increasing playback generation. The outbound buffer atomically removes unsent media and marks from older generations, then sends Twilio `clear`. Marks correlate response playback without placing response IDs in metric dimensions.
@@ -251,9 +263,11 @@ Nova bidirectional streams have a bounded connection lifetime. The continuation 
 
 1. Retain only bounded immutable FINAL transcript history.
 2. Start a replacement stream with the same persona snapshot and model configuration.
-3. Send prior caller/agent text as non-interactive `USER`/`ASSISTANT` history blocks.
-4. Hand input/output ownership to the replacement stream atomically.
+3. Keep the original stream active during startup. Send the snapshot and newly finalized turns as non-interactive history with the original speaker roles.
+4. Open input, replay the bounded audio buffer and switch routing under one lock. Discard stale playback still queued in the application. Audio already delivered to Twilio can still play. Continue recording its usage separately.
 5. Retire the previous stream with bounded cleanup.
+
+The replacement has 10 seconds to start. Catching up on newly finalized history, opening input and replaying up to three seconds of audio share a one-second switch deadline. Retirement has a separate two-second limit. If the new stream cannot carry the final turns, the unfinalized input overruns the replay window during startup, or a turn arrives too late to append, the call reports a continuation failure. The replay buffer can overlap finalized speech because the provider does not give this adapter exact audio boundaries.
 
 Twilio state, application session identity, resamplers, persistence ordering, and turn counters remain unchanged. Startup and handoff failures are normalized separately so the call can record a precise terminal cause.
 
@@ -291,7 +305,7 @@ Partition key: `session_id`. `CallSidIndex` supports lookup by Twilio call SID.
 
 Stored call data includes Twilio call and stream identifiers, persona ID/version, model ID, lifecycle timestamps, status, bounded outcome/reason/error codes, turn counts, duration, observed Nova input/output speech/text token counts, usage coverage status and stream counts, and TTL. Phone numbers are not stored. Usage status distinguishes missing/partial telemetry from observed usage, but never certifies final billing completeness.
 
-The terminal update is conditional on the session not already having an end timestamp. Competing cleanup paths therefore produce one durable terminal result.
+The terminal update requires an existing session without an end timestamp. After a confirmed create, an activation or transcript failure can trigger a single conditional recovery attempt. A failed or unconfirmed create never authorizes recovery. An in-flight terminal write with an uncertain result is not replayed by cleanup. Review the session record and logs after an ambiguous write or prolonged outage.
 
 The reserved `demo-budget#<environment>` ledger row has no `call_sid`, so it does not enter `CallSidIndex`. Its TTL follows the rolling budget window rather than transcript retention. Conditional writes provide durable admission accounting across restarts without adding a provisioned database or new table. The configured admission limit is bounded to keep the ledger within DynamoDB's item-size limit.
 
@@ -299,9 +313,9 @@ The reserved `demo-budget#<environment>` ledger row has no `call_sid`, so it doe
 
 Partition key: `session_id`; sort key: numeric `turn_number`.
 
-When transcript persistence is enabled, only FINAL caller and agent turns are stored. One per-call coordinator assigns deterministic order. Stable upstream source-event IDs are used for deduplication when available. Querying the partition returns transcript order directly.
+When transcript persistence is enabled, only FINAL caller and agent turns are stored. One per-call coordinator assigns deterministic order. Stable upstream source-event IDs are used for deduplication when available. The admin reader follows the pagination cursor through empty and nonempty pages, then orders retained turns numerically.
 
-All three tables use configurable names. Session and transcript data default to a seven-day TTL.
+All three tables use configurable names. Session and transcript data default to a seven-day TTL. Each lookup uses a single time cutoff. The reader skips expired records and excludes the reserved admission ledger. For legacy sessions without an expiry field, the cutoff uses the start time plus the configured retention period. When a call ID matches several sessions, the latest retained start time wins.
 
 ## Security and privacy boundaries
 
@@ -326,7 +340,7 @@ All three tables use configurable names. Session and transcript data default to 
 - Raw audio, complete prompts, transcript text, credentials, request headers, and phone numbers are excluded from default logs.
 - The admission ledger stores HMACs of caller and call identifiers with each admission timestamp. It expires through DynamoDB TTL. The separate hourly attempt history stays in memory.
 - Demo transcript-content persistence defaults off; session outcome, selected persona version, and aggregate turn counts remain observable.
-- The sanitizer recursively redacts sensitive key categories before local or CloudWatch output.
+- The sanitizer recursively redacts sensitive fields before local or CloudWatch output. Only four recognized top-level Nova token counters can retain bounded nonnegative integer values. See the [offline estimator](cost-estimates.md) for the field names.
 - Twilio identifiers are hashed for log correlation.
 - Metric dimensions are fixed and low-cardinality: `Environment`, `Component`, and optional `Outcome`.
 - Administration and transcript retrieval are local CLI operations, not public routes.
@@ -346,14 +360,14 @@ Representative metrics:
 - barge-ins
 - continuation attempts, successes, and failures
 
-Terminal call metrics are guarded for exactly-once publication. The bootstrap command creates or updates:
+Terminal call metrics are guarded for exactly-once publication. The bootstrap command manages the following resources.
 
 - a seven-day CloudWatch log group retention policy
 - one failed-call alarm
 - one call-start-to-first-audio alarm
 - a reliability dashboard with call outcomes, latency, error components, and continuation health
 
-Alarm actions are disabled because notification targets and thresholds are deployment-specific. Operators should connect actions and tune thresholds from real traffic baselines.
+New alarms start with actions disabled. Set notification targets and tune thresholds using real traffic. Bootstrap checks metric identity, creates only missing alarms and verifies the result. Matching alarms keep their notifications, thresholds and evaluation settings. Coordinate initial setup so another operator cannot create alarms between inspection and creation.
 
 ## Liveness and readiness
 
@@ -367,12 +381,13 @@ Alarm actions are disabled because notification targets and thresholds are deplo
 - `CallSidIndex` exists, is active, and has the expected schema
 - TTL is configured correctly
 - the active persona exists and can produce a valid immutable snapshot
+- in demo mode, every configured digit resolves to its persona and the environment’s admission ledger can be read
 
-Readiness does not invoke Nova and does not create or mutate resources.
+Readiness does not invoke Nova or mutate resources. A full ledger is a valid read. A busy worker can still pass a release check. The deadline covers client creation and the combined probes. Synchronous SDK reads already in progress may finish after cancellation, so the CLI can take longer to exit while Python waits for its worker threads.
 
 ## Public demo status
 
-The Pages site reads `GET /demo-status` while visible. The endpoint is available only in demo mode. It checks live reservations and leases, reads the global ledger without charging it, then verifies readiness and the configured menu. The worker coalesces concurrent requests and caches results for up to 15 seconds. Successful menu admission invalidates the cached budget check. Busy slots take precedence. An unverified state displays as unknown. The public status cannot predict an individual caller’s eligibility or reserve a conversation.
+The Pages site reads `GET /demo-status` while visible. The endpoint is available only in demo mode. It checks live reservations and leases, reads the global ledger without charging it, then verifies readiness and the configured menu. The worker coalesces concurrent requests and caches results for up to 15 seconds. Successful menu admission and uncertain write results invalidate the cached budget check. Busy slots take precedence. An unverified state displays as unknown. The public status cannot predict an individual caller’s eligibility or reserve a conversation.
 
 After a normal Twilio stop, the worker counts conversations with sustained inbound audio, both speakers’ final turns and outbound model audio. It keeps only the time to first model audio and the number of interruption clears sent for the most recent 100 qualifying conversations. The public summary shows their median latency and total clears after five conversations. These counters are independent of transcript retention and reset on worker restart. No identity, raw sample, persona, phone number or transcript is included in the response.
 
@@ -380,21 +395,13 @@ After a normal Twilio stop, the worker counts conversations with sustained inbou
 
 Cleanup may be triggered by a Twilio stop event, socket close, Nova failure, queue overflow, cancellation, or process shutdown. `CallSession.close()` serializes cleanup with a lock and tolerates repeated calls.
 
-Conceptual order:
+1. Preserve the first call outcome, stop accepting media and cancel the idle guard.
+2. Cancel blocked startup work before closing its transport. For an established call, cancel the audio writer and keep its observer available.
+3. End the reader when the SDK signals end-of-stream. During close, discard playback, accept remaining final turns from the current unsuppressed generation and account for usage across generations. Drain time is limited.
+4. Signal the persistence worker through a reserved control slot. Drain accepted writes in order and construct the terminal update with the final counts and cleanup status. An eligible recovery attempt gets its own cleanup timeout.
+5. Log the final outcome and complete cleanup. Repeated close requests do not start another drain.
 
-```text
-mark closing
-→ stop accepting media
-→ cancel idle guard and input writer
-→ close Nova with bounded output/usage drainage
-→ stop/cancel remaining sibling media tasks
-→ enqueue one terminal persistence update
-→ drain persistence within timeout
-→ publish terminal metrics once
-→ mark closed
-```
-
-Every wait is bounded. Timeout and secondary cleanup errors are retained as controlled codes without replacing the first failure cause.
+The queue bound applies to data events. The worker needs room for both the creation and activation events at startup, so the minimum is two plus the internal control slot. The timeout applies to each bounded step, so the total shutdown time can exceed one timeout interval.
 
 ## Deployment model
 
@@ -402,7 +409,7 @@ Every wait is bounded. Timeout and secondary cleanup errors are retained as cont
 
 The [EC2 deployment](../ops/ec2/README.md) runs one ARM64 container under systemd. CloudFront terminates HTTPS and WSS and forwards requests through a VPC origin. The instance allows port 8000 only from the CloudFront service security group. The app verifies Twilio signatures against the public URLs.
 
-This deployment overrides the default concurrency limit of two and permits one reserved or active media session. It uses bounded local logs and DynamoDB session metadata. The worker reads its signing configuration at startup through the instance role. Restarting the worker interrupts any active conversation.
+This deployment overrides the default concurrency limit of two and permits one reserved or active media session. It uses bounded local logs and DynamoDB session metadata. The worker reads its signing configuration at startup through the instance role. Restarting the worker interrupts any active conversation. The installer checks the installed image pin against the running container before replacing local files. A failed update attempts to restore the saved files and verify both readiness and the previous image ID. See the [recovery procedure](../ops/ec2/README.md#recover-from-an-installation-failure) if either step fails.
 
 ### Local development and optional Fargate deployment
 

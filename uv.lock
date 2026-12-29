@@ -811,7 +811,7 @@ wheels = [
 
 [[package]]
 name = "realtime-voice-agent"
-version = "0.1.0"
+version = "2.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "aws-sdk-bedrock-runtime" },

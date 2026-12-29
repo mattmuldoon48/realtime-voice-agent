@@ -10,7 +10,36 @@ A small local script checks [demo capacity](https://di4n2g21j73ul.cloudfront.net
 
 **Performance measurements.** The static benchmark covers three signed synthetic WebSocket streams on December 12, 2026. First incoming audio reached the test client 854, 878 and 868 ms after stream start (median 868 ms). The test used silence and skipped the telephone network. The live counters are separate. They count cleanly stopped demo streams with sustained caller audio, final turns from both participants and outbound model audio. After five qualifying conversations, the page shows the median time from server session creation to first model audio and the number of playback clear commands sent to Twilio for interruptions. These measure server behavior, excluding dialing and menu time. The count covers this worker's lifetime. Timing and clear totals cover its latest 100 qualifying conversations. Restarting the worker clears these anonymous counters but preserves admission limits in DynamoDB.
 
-Run `python scripts/build_site.py` to package the page and version the stylesheet, script and favicon by content. Preview with `python -m http.server 4174 --directory dist/site`. The production status endpoint permits browser reads only from the portfolio origin. Use a local test response for live states in a preview.
+Run `python scripts/build_site.py` to package the page and version the stylesheet, script, favicon and evaluation report by content. Preview with `python -m http.server 4174 --directory dist/site`. The production status endpoint permits browser reads only from the portfolio origin. Use a local test response for live states in a preview.
+
+## V2.3 monitoring and portfolio results
+
+The [V2.3 evaluation report](site/evaluation.json) records 240 passing scripted calls across four personas and six scenarios. The [reproduction guide](docs/evaluations.md) explains what the timings cover. The page shows these checks separately from live conversations and the December 12 benchmark.
+
+CloudWatch setup preserves configured notifications and thresholds. The [offline cost estimator](docs/cost-estimates.md) uses observed speech and text counts, rates you enter and optional billed phone time. It leaves estimates blank when their inputs are incomplete.
+
+## V2.2 offline call evaluations
+
+From a development checkout with the locked dependencies installed, run the [scripted call matrix](docs/evaluations.md).
+
+```bash
+uv run --frozen python scripts/evaluate.py --repeats 10 --output dist/evaluation.json
+```
+
+Each repetition exercises six scenarios across all four keypad routes. The runner checks the signed webhooks, stream, selected persona, playback, turn counts, privacy settings and cleanup. It reports failures and timeouts alongside local median and p95 timings. Scripted provider replies let the test run without credentials. The measurements exclude the phone network and live inference.
+
+## V2.1 audio and conversation continuity
+
+The phone output filter reduces high-frequency sounds that would otherwise fold into the speech band. It adds 2.5 ms of signal delay. Lost playback acknowledgements now use the queued audio duration plus a 250 ms allowance, so the idle check can resume. During a long call, the original stream continues to handle turns while its replacement starts. The [handoff design](docs/architecture.md#long-call-continuation) explains the replay limit and failure cases.
+
+## V2.0 reliability changes
+
+- The Nova reader stops at end-of-stream. During hangup the agent drops queued playback and still counts final turns and usage from the closing conversation.
+- Demo readiness verifies the full menu and reads the admission ledger. A missing menu entry stops a new call before it spends an admission.
+- A failed activation or transcript write during cleanup can trigger a bounded final update for a confirmed session. Admin lookups follow every result page and exclude expired data.
+- The [EC2 installer](ops/ec2/README.md#recover-from-an-installation-failure) checks the running image before replacement. If a replacement fails, it attempts to restore and verify the previous release.
+
+These changes take effect when the updated application and deployment tools are installed. The benchmark above predates V2.0.
 
 ## What it demonstrates
 
@@ -82,7 +111,7 @@ Configure one voice-capable Twilio number's incoming webhook as `POST https://YO
 
 ## Public demo flow
 
-1. Twilio signs `POST /voice`. The application validates the exact public URL, HMACs the caller/call identifiers, applies the rolling caller limit and global capacity check, then atomically charges the durable admission budget before presenting the menu.
+1. Twilio signs `POST /voice`. The application validates the exact public URL, HMACs the caller/call identifiers, checks caller limits and capacity, verifies ledger eligibility and loads every menu label. It checks capacity again and atomically charges the durable budget before presenting the menu.
 2. The caller hears the portfolio/privacy disclaimer and presses one digit for Care Coordinator, Financial Services Assistant, Travel Concierge, or History Guide. The menu allows at most three selections within 45 seconds; retries do not reset its deadline.
 3. Signed `POST /select-persona` maps the digit to a configured persona ID, reloads its current version from DynamoDB, and reserves one short-lived global slot.
 4. Twilio receives `<Connect><Stream>` with only an opaque reservation parameter. Persona IDs and prompts are not placed in the media URL.
@@ -94,7 +123,7 @@ Configure one voice-capable Twilio number's incoming webhook as `POST https://YO
 
 Twilio may bill answered calls even if the caller hangs up at the menu or never reaches Nova. Configure Twilio Usage Triggers, balance alerts, geographic permissions, and AWS Budgets separately.
 
-The default rolling 24-hour allowance is 3 admissions per caller and 10 total. These limits include menu-only calls and abandoned menus. DynamoDB applies both limits in one conditional ledger update. The ledger uses keyed hashes and survives restarts. Replaying a call ID cannot buy a new deadline. A separate hourly attempt limit and the active-call leases run in memory.
+The default rolling 24-hour allowance is 3 admissions per caller and 10 total. A failed menu lookup counts toward the local hourly attempt limit and leaves the durable allowance intact. These limits include menu-only calls and abandoned menus. DynamoDB applies both limits in one conditional ledger update. The ledger uses keyed hashes and survives restarts. Replaying a call ID cannot buy a new deadline. A separate hourly attempt limit and the active-call leases run in memory.
 
 Deadlines are enforced by the application at callbacks, during setup, and on active media. Twilio's remote menu speech, callback delivery, and bounded cleanup can outlast a deadline; these controls are not an exact PSTN billing cutoff.
 
@@ -194,7 +223,8 @@ uv run python scripts/admin.py preflight
 
 - `/health` is dependency-free process liveness.
 - `/ready` and `admin.py preflight` share the same bounded, read-only AWS readiness service.
-- Readiness checks AWS identity safety, DynamoDB table/index/TTL contracts, and the active persona. It does not invoke Nova or start a call.
+- Readiness checks AWS identity, DynamoDB table/index/TTL contracts and the active persona. In demo mode it also resolves every configured menu digit and reads the environment’s admission ledger. These checks make no calls to Nova and spend no admissions.
+- A missing menu or unreadable ledger returns HTTP 503 with `DEMO_MENU_UNAVAILABLE` or `DEMO_LEDGER_UNAVAILABLE`. A busy worker or a full allowance can still pass readiness. Use `/demo-status` for caller availability.
 
 ## Persistence and transcript retrieval
 
@@ -204,7 +234,9 @@ Three DynamoDB tables separate access patterns:
 - `RealtimeVoiceAgentSessions`: lifecycle metadata keyed by application session ID, with `CallSidIndex` for Twilio call lookup.
 - `RealtimeVoiceAgentTranscriptTurns`: FINAL turns keyed by session ID and numeric turn number.
 
-Session and transcript rows have a seven-day default TTL. The admission ledger has its own rolling expiration.
+Session and transcript rows have a seven-day default TTL. Admin queries exclude expired sessions and turns even while DynamoDB deletion is pending. The call ID lookup returns the latest retained session across all pages. The admission ledger has its own rolling expiration.
+
+The persistence queue must hold at least two data events. The retry base delay must be greater than zero and at most one second. The cleanup timeout must be finite and positive. Existing defaults meet these requirements.
 
 With the default `DEMO_PERSIST_TRANSCRIPTS=false`, public-demo sessions retain lifecycle metadata, selected persona version, outcomes, and aggregate turn counts but do not write transcript-content rows. The disclaimer still instructs callers not to provide sensitive information.
 
@@ -217,7 +249,7 @@ uv run python scripts/admin.py transcripts get --call-sid TWILIO_CALL_SID
 
 Local logs are newline-delimited JSON. The sanitizer recursively redacts auth material, credentials, phone fields, prompts, raw audio, and transcript text. Twilio identifiers are hashed before logging. Per-frame success logs are DEBUG-only; INFO retains lifecycle summaries and errors.
 
-Enable CloudWatch in `.env`, then create/update the log group, alarms, and dashboard:
+Enable CloudWatch in `.env`, then run the bootstrap command to configure log retention, create any missing alarms and update the dashboard. Run only one bootstrap at a time. Existing alarms keep their settings.
 
 ```bash
 CLOUDWATCH_ENABLED=true

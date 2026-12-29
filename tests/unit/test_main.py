@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import create_autospec
 
@@ -435,9 +436,20 @@ def test_demo_invalid_selection_repeats_menu_without_reserving_media() -> None:
     assert "<Connect>" not in response.text
 
 
-def test_demo_selection_loads_versioned_persona_in_shared_runtime_without_transcript_text() -> None:
+@pytest.mark.parametrize(
+    ("digit", "persona_id"),
+    [
+        ("1", "care-coordinator"),
+        ("2", "financial-services-assistant"),
+        ("3", "travel-concierge"),
+        ("4", "history-guide"),
+    ],
+)
+def test_demo_selection_loads_versioned_persona_in_shared_runtime_without_transcript_text(
+    digit: str, persona_id: str
+) -> None:
     store = _demo_store()
-    selected = store.personas["travel-concierge"]
+    selected = store.personas[persona_id]
     nova = FakeNovaTransport(
         output_events=(
             OutputAudio(pcm16le_24khz=b"\x01\x00" * 480),
@@ -461,7 +473,7 @@ def test_demo_selection_loads_versioned_persona_in_shared_runtime_without_transc
             persistence_store=store,
         )
     ) as client:
-        reservation_token = _reserve_demo_call(client, call_form=call_form, digit="3")
+        reservation_token = _reserve_demo_call(client, call_form=call_form, digit=digit)
         with client.websocket_connect("/media", headers=_valid_media_headers()) as websocket:
             websocket.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
             websocket.send_json(
@@ -1595,4 +1607,174 @@ def test_claimed_slot_is_released_on_unexpected_persona_setup_failure(
                 websocket.receive_json()
         monkeypatch.setattr(store, "get_persona", original_get)
         assert "<Gather" in _signed_post(client, "/voice", {"CallSid": "CA" + "b" * 32}).text
+        assert not store.sessions
+
+
+@pytest.mark.parametrize("missing", ["care-coordinator", "history-guide"])
+def test_missing_menu_entry_blocks_release_and_preserves_last_admission(missing: str) -> None:
+    settings = _settings(demo_mode_enabled=True, demo_budget_max_calls=1)
+    store = _demo_store()
+    budget = InMemoryDemoBudgetStore(settings.to_demo_runtime_config())
+    form = {"CallSid": "CA" + "4" * 32}
+    with TestClient(
+        create_app(
+            settings,
+            persistence_store=store,
+            demo_budget_store=budget,
+            readiness_checker=FakeReadiness(ReadinessResult.ready()),
+        )
+    ) as client:
+        assert client.get("/demo-status").json()["availability"] == "available"
+        removed = store.personas.pop(missing)
+        assert client.get("/health").status_code == 200
+        response = client.get("/ready")
+        assert response.status_code == 503
+        assert response.json() == {"status": "not_ready", "error_code": "DEMO_MENU_UNAVAILABLE"}
+        rejected = _signed_post(client, "/voice", form)
+        assert "<Hangup" in rejected.text and "<Gather" not in rejected.text
+        assert missing not in rejected.text
+        assert client.get("/demo-status").json()["availability"] == "unknown"
+        assert not budget.global_full()
+
+        store.personas[missing] = removed
+        assert client.get("/ready").status_code == 200
+        assert "<Hangup" in _signed_post(client, "/voice", form).text
+        assert "<Hangup" in _signed_post(client, "/select-persona", {**form, "Digits": "1"}).text
+        assert not budget.global_full()
+        valid = {"CallSid": "CA" + "5" * 32}
+        assert "<Gather" in _signed_post(client, "/voice", valid).text
+        assert budget.global_full()
+        # The allowance is exhausted but the deployment is healthy.
+        assert client.get("/ready").status_code == 200
+        assert client.get("/demo-status").json()["availability"] == "daily_limit"
+
+
+def test_ready_probes_ledger_even_when_media_capacity_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(demo_mode_enabled=True, demo_global_concurrency_limit=1)
+    budget = InMemoryDemoBudgetStore(settings.to_demo_runtime_config())
+
+    def broken_read() -> bool:
+        raise DemoBudgetError("private table details")
+
+    with TestClient(
+        create_app(
+            settings,
+            persistence_store=_demo_store(),
+            demo_budget_store=budget,
+            readiness_checker=FakeReadiness(ReadinessResult.ready()),
+        )
+    ) as client:
+        _reserve_demo_call(client, call_form={"CallSid": "CA" + "7" * 32}, digit="1")
+        assert client.get("/ready").status_code == 200
+        monkeypatch.setattr(budget, "global_full", broken_read)
+        assert client.get("/demo-status").json()["availability"] == "busy"
+        response = client.get("/ready")
+        assert response.status_code == 503
+        assert response.json() == {"status": "not_ready", "error_code": "DEMO_LEDGER_UNAVAILABLE"}
+        assert client.get("/health").status_code == 200
+
+
+def test_ready_bounds_demo_reads_under_the_same_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _demo_store()
+    release = threading.Event()
+
+    def blocked_read(persona_id: str) -> Persona | None:
+        release.wait(timeout=2)
+        return store.personas[persona_id]
+
+    monkeypatch.setattr(store, "get_persona", blocked_read)
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True, readiness_timeout_seconds=0.05),
+            persistence_store=store,
+            readiness_checker=FakeReadiness(ReadinessResult.ready()),
+        )
+    ) as client:
+        try:
+            start = time.monotonic()
+            response = client.get("/ready")
+            assert time.monotonic() - start < 1
+            assert response.status_code == 503
+            assert response.json()["error_code"] == "READINESS_TIMEOUT"
+        finally:
+            release.set()
+
+
+def test_demo_retries_reuse_the_prepared_menu_and_a_single_charge() -> None:
+    settings = _settings(demo_mode_enabled=True, demo_budget_max_calls=1)
+    store = _demo_store()
+    budget = InMemoryDemoBudgetStore(settings.to_demo_runtime_config())
+    form = {"CallSid": "CA" + "8" * 32}
+    with TestClient(
+        create_app(settings, persistence_store=store, demo_budget_store=budget)
+    ) as client:
+        assert "<Gather" in _signed_post(client, "/voice", form).text
+        assert budget.global_full()
+        assert "<Gather" in _signed_post(client, "/voice", form).text
+        assert "<Gather" in _signed_post(client, "/select-persona", {**form, "Digits": "9"}).text
+        assert store.persona_reads == 4
+        # A selection still requires a fresh versioned persona.
+        del store.personas["history-guide"]
+        assert "<Hangup" in _signed_post(client, "/select-persona", {**form, "Digits": "4"}).text
+
+
+def test_uncertain_admission_invalidates_cached_availability() -> None:
+    class LostReply(InMemoryDemoBudgetStore):
+        def admit(self, call_key: str, *, caller_key: str) -> bool:
+            assert super().admit(call_key, caller_key=caller_key)
+            raise DemoBudgetError("reply lost after commit")
+
+    settings = _settings(demo_mode_enabled=True, demo_budget_max_calls=1)
+    budget = LostReply(settings.to_demo_runtime_config())
+    form = {"CallSid": "CA" + "1" * 32}
+    with TestClient(
+        create_app(
+            settings,
+            persistence_store=_demo_store(),
+            demo_budget_store=budget,
+            readiness_checker=FakeReadiness(ReadinessResult.ready()),
+        )
+    ) as client:
+        assert client.get("/demo-status").json()["availability"] == "available"
+        assert "<Hangup" in _signed_post(client, "/voice", form).text
+        assert budget.global_full()
+        assert client.get("/demo-status").json()["availability"] == "daily_limit"
+        assert "<Hangup" in _signed_post(client, "/voice", form).text
+        assert "<Hangup" in _signed_post(client, "/select-persona", {**form, "Digits": "1"}).text
+
+
+@pytest.mark.parametrize("phase", ["selection", "media"])
+def test_demo_rejects_wrong_persona_even_when_versions_match(phase: str) -> None:
+    store = _demo_store()
+    form = {"CallSid": "CA" + "8" * 32}
+    selected = store.personas["travel-concierge"]
+    other = replace(store.personas["history-guide"], version=selected.version)
+    with TestClient(
+        create_app(
+            _settings(demo_mode_enabled=True),
+            persistence_store=store,
+            nova_transport_factory=lambda _config: FakeNovaTransport(),
+        )
+    ) as client:
+        if phase == "selection":
+            assert "<Gather" in _signed_post(client, "/voice", form).text
+            store.personas[selected.persona_id] = other
+            response = _signed_post(client, "/select-persona", {**form, "Digits": "3"})
+            assert "<Hangup" in response.text
+            assert "demoReservation" not in response.text
+        else:
+            token = _reserve_demo_call(client, call_form=form, digit="3")
+            store.personas[selected.persona_id] = other
+            with client.websocket_connect("/media", headers=_valid_media_headers()) as websocket:
+                websocket.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+                websocket.send_json(
+                    _start_message(
+                        custom_parameters={"demoReservation": token}, call_sid=form["CallSid"]
+                    )
+                )
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    websocket.receive_json()
+            assert closed.value.code == 1011
         assert not store.sessions

@@ -264,11 +264,13 @@ def test_transcript_command_emits_readable_numeric_ordered_json(
     ],
 )
 def test_preflight_uses_shared_readiness_and_returns_process_status(
+    monkeypatch: pytest.MonkeyPatch,
     result: ReadinessResult,
     expected_status: int,
     expected_document: dict[str, str],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setenv("DEMO_MODE_ENABLED", "false")
     status = run(
         ["preflight"],
         store_factory=lambda _config: pytest.fail("preflight constructed runtime store"),
@@ -277,3 +279,87 @@ def test_preflight_uses_shared_readiness_and_returns_process_status(
 
     assert status == expected_status
     assert json.loads(capsys.readouterr().out) == expected_document
+
+
+@pytest.mark.parametrize(
+    ("choices", "ledger_fails", "error"),
+    [
+        ("1:concierge", False, None),
+        ("1:concierge,2:missing", False, "DEMO_MENU_UNAVAILABLE"),
+        ("1:concierge", True, "DEMO_LEDGER_UNAVAILABLE"),
+    ],
+)
+def test_preflight_checks_demo_menu_and_environment_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    choices: str,
+    ledger_fails: bool,
+    error: str | None,
+) -> None:
+    monkeypatch.setenv("DEMO_MODE_ENABLED", "true")
+    monkeypatch.setenv("DEMO_PERSONA_CHOICES", choices)
+    monkeypatch.setenv("APP_ENV", "demo")
+    reads: list[str] = []
+
+    class ReadOnlyLedger:
+        def __init__(self, *args: object, environment: str) -> None:
+            self.environment = environment
+
+        def global_full(self) -> bool:
+            reads.append(self.environment)
+            if ledger_fails:
+                raise RuntimeError("private failure")
+            return True
+
+    monkeypatch.setattr("realtime_voice_agent.admin.cli.DynamoDemoBudgetStore", ReadOnlyLedger)
+    code = run(
+        ["preflight"],
+        store_factory=lambda _: FakeAdminStore(),
+        readiness_factory=lambda *_: FakeReadiness(ReadinessResult.ready()),
+    )
+    assert reads == ([] if error == "DEMO_MENU_UNAVAILABLE" else ["demo"])
+    assert code == (1 if error else 0)
+    assert json.loads(capsys.readouterr().out) == (
+        {"status": "not_ready", "error_code": error} if error else {"status": "ready"}
+    )
+
+
+def test_demo_preflight_uses_bounded_read_only_dynamo_clients(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("DEMO_MODE_ENABLED", "true")
+    monkeypatch.setenv("DEMO_PERSONA_CHOICES", "1:concierge")
+    monkeypatch.setenv("APP_ENV", "demo")
+    session = Mock()
+    client = session.client.return_value
+    timestamp = {"S": "2026-01-02T00:00:00+00:00"}
+    client.get_item.side_effect = [
+        {
+            "Item": {
+                "persona_id": {"S": "concierge"},
+                "name": {"S": "Concierge"},
+                "system_prompt": {"S": "Private test value"},
+                "voice_id": {"S": "matthew"},
+                "version": {"N": "1"},
+                "active": {"BOOL": False},
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            }
+        },
+        {},  # First deployment can have an empty ledger.
+    ]
+    monkeypatch.setattr("realtime_voice_agent.readiness.boto3.Session", Mock(return_value=session))
+    code = run(["preflight"], readiness_factory=lambda *_: FakeReadiness(ReadinessResult.ready()))
+    assert code == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "ready"}
+    assert [call.kwargs["Key"] for call in client.get_item.call_args_list] == [
+        {"persona_id": {"S": "concierge"}},
+        {"session_id": {"S": "demo-budget#demo"}},
+    ]
+    assert len(client.method_calls) == 2
+    for call in session.client.call_args_list:
+        config = call.kwargs["config"]
+        assert config.read_timeout <= 2 and config.connect_timeout <= 2
+        assert config.retries["total_max_attempts"] == 1

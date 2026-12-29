@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import pytest
 from botocore.exceptions import (  # type: ignore[import-untyped]
@@ -13,7 +14,7 @@ from botocore.exceptions import (  # type: ignore[import-untyped]
 
 from realtime_voice_agent.config import PersistenceRuntimeConfig
 from realtime_voice_agent.persistence.dynamodb import DynamoPersistenceStore
-from realtime_voice_agent.persistence.errors import PersistenceError
+from realtime_voice_agent.persistence.errors import PersistenceError, PersistenceNotFoundError
 from realtime_voice_agent.persistence.models import (
     PersistedSessionStatus,
     SessionTerminal,
@@ -281,6 +282,9 @@ def test_explicit_dynamodb_rejections_are_normalized_as_retryable(error_code: st
     assert captured.value.retryable is True
 
 
+_NOW = int(datetime(2026, 8, 5, tzinfo=UTC).timestamp())
+
+
 def test_transcript_retrieval_returns_numeric_turn_order_and_json_safe_numbers() -> None:
     client = FakeDynamoClient()
     client.get_items["sessions"] = {
@@ -294,7 +298,7 @@ def test_transcript_retrieval_returns_numeric_turn_order_and_json_safe_numbers()
         _turn_item(2, "AGENT", "Welcome", "agent-final"),
         _turn_item(1, "CALLER", "Hello", "caller-final"),
     ]
-    store = DynamoPersistenceStore(_CONFIG, client=client)
+    store = DynamoPersistenceStore(_CONFIG, client=client, clock=lambda: _NOW)
 
     transcript = store.get_transcript(session_id="session-1")
 
@@ -302,6 +306,106 @@ def test_transcript_retrieval_returns_numeric_turn_order_and_json_safe_numbers()
     assert isinstance(transcript.session["inbound_media_frames"], int)
     assert [turn.turn_number for turn in transcript.turns] == [1, 2]
     assert [turn.text for turn in transcript.turns] == ["Hello", "Welcome"]
+
+
+def _session_item(
+    session_id: str = "session-1", *, started: str = "2026-08-04T12:00:00Z", expires: int = _NOW + 1
+) -> dict[str, object]:
+    return {
+        "session_id": {"S": session_id},
+        "call_sid": {"S": "call-1"},
+        "started_at": {"S": started},
+        "expires_at": {"N": str(expires)},
+    }
+
+
+def test_transcript_pages_both_queries_and_uses_latest_retained_session() -> None:
+    client = Mock()
+    clock = Mock(return_value=_NOW)
+    older = _session_item("session-0", started="2026-08-04T13:00:00+02:00")
+    latest = _session_item()
+    expired = _session_item("session-2", started="2026-08-04T13:00:00Z", expires=_NOW)
+    expired_turn = _turn_item(3, "AGENT", "Expired", "3")
+    expired_turn["expires_at"] = {"N": str(_NOW)}
+    index_key = {"call_sid": {"S": "call-1"}, "session_id": {"S": "session-0"}}
+    next_index_key = {**index_key, "session_id": {"S": "session-2"}}
+    turn_key = {"session_id": {"S": "session-1"}, "turn_number": {"N": "1"}}
+    next_turn_key = {**turn_key, "turn_number": {"N": "3"}}
+    client.query.side_effect = [
+        {"Items": [older], "LastEvaluatedKey": index_key},
+        {"Items": [], "LastEvaluatedKey": next_index_key},
+        {"Items": [expired, latest], "LastEvaluatedKey": {}},
+        {"Items": [_turn_item(1, "CALLER", "Hello", "1")], "LastEvaluatedKey": turn_key},
+        {"Items": [], "LastEvaluatedKey": next_turn_key},
+        {"Items": [expired_turn, _turn_item(10, "AGENT", "Welcome", "10")]},
+    ]
+    store = DynamoPersistenceStore(_CONFIG, client=client, clock=clock)
+
+    view = store.get_transcript(call_sid="call-1")
+
+    clock.assert_called_once_with()
+    assert view.session["session_id"] == "session-1"
+    assert [turn.turn_number for turn in view.turns] == [1, 10]
+    requests = [call.kwargs for call in client.query.call_args_list]
+    assert [request.get("ExclusiveStartKey") for request in requests] == [
+        None,
+        index_key,
+        next_index_key,
+        None,
+        turn_key,
+        next_turn_key,
+    ]
+    for request in requests[:3]:
+        assert request["IndexName"] == "CallSidIndex"
+        assert "ConsistentRead" not in request
+    for request in requests[3:]:
+        assert request["ConsistentRead"] is request["ScanIndexForward"] is True
+        assert request["ExpressionAttributeValues"][":session_id"] == {"S": "session-1"}
+    for request in requests:
+        assert request["ExpressionAttributeValues"][":now"] == {"N": str(_NOW)}
+
+
+@pytest.mark.parametrize("by_call", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_expired_metadata_is_unavailable_without_reading_turns(by_call: bool, legacy: bool) -> None:
+    client = Mock()
+    row = _session_item(expires=_NOW)
+    if legacy:
+        del row["expires_at"]
+        row["started_at"] = {"S": "2026-07-29T00:00:00Z"}  # Exactly seven days old.
+    client.get_item.return_value = {"Item": row}
+    client.query.return_value = {"Items": [row]}
+    store = DynamoPersistenceStore(_CONFIG, client=client, clock=lambda: _NOW)
+    lookup = {"call_sid": "call-1"} if by_call else {"session_id": "session-1"}
+
+    with pytest.raises(PersistenceNotFoundError, match="SESSION_NOT_FOUND"):
+        store.get_transcript(**lookup)
+
+    assert client.query.call_count == int(by_call)
+
+
+def test_budget_ledger_is_never_a_transcript() -> None:
+    client = Mock()
+    store = DynamoPersistenceStore(_CONFIG, client=client)
+    with pytest.raises(PersistenceNotFoundError, match="SESSION_NOT_FOUND"):
+        store.get_transcript(session_id="demo-budget#demo")
+    client.get_item.assert_not_called()
+    client.query.assert_not_called()
+
+
+def test_later_page_failure_never_returns_partial_transcript_or_endpoint() -> None:
+    client = Mock()
+    client.get_item.return_value = {"Item": _session_item()}
+    client.query.side_effect = [
+        {
+            "Items": [_turn_item(1, "CALLER", "Hello", "1")],
+            "LastEvaluatedKey": {"session_id": {"S": "session-1"}, "turn_number": {"N": "1"}},
+        },
+        ReadTimeoutError(endpoint_url="https://private.invalid"),
+    ]
+    store = DynamoPersistenceStore(_CONFIG, client=client, clock=lambda: _NOW)
+    with pytest.raises(PersistenceError, match=r"^TRANSCRIPT_GET_FAILED$"):
+        store.get_transcript(session_id="session-1")
 
 
 def _persona_item(*, persona_id: str, version: int, active: bool) -> dict[str, object]:
@@ -366,6 +470,9 @@ def test_terminal_usage_counters_and_coverage_are_persisted_with_lifecycle() -> 
 
     assert store.finish_session(terminal) is True
     request = client.update_requests[0]
+    assert request["ConditionExpression"] == (
+        "attribute_not_exists(ended_at) AND (#status = :starting OR #status = :active)"
+    )
     values = request["ExpressionAttributeValues"]
     assert isinstance(values, dict)
     assert values[":input_speech"] == {"N": "11"}
@@ -386,3 +493,15 @@ def test_terminal_usage_counters_and_coverage_are_persisted_with_lifecycle() -> 
         ("nova_usage_expected_streams", ":usage_expected"),
     ):
         assert f"{attribute} = {value}" in expression
+
+
+@pytest.mark.parametrize("invalid", [{"version": {"N": "0"}}, {"name": {"S": "   "}}])
+def test_invalid_persisted_persona_maps_to_a_controlled_error(invalid: dict) -> None:
+    client = FakeDynamoClient()
+    client.get_items["personas"] = {
+        **_persona_item(persona_id="concierge", version=1, active=True),
+        **invalid,
+    }
+    store = DynamoPersistenceStore(_CONFIG, client=client)
+    with pytest.raises(PersistenceError, match="PERSISTED_PERSONA_INVALID"):
+        store.get_persona("concierge")

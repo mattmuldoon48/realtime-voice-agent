@@ -406,3 +406,97 @@ async def test_stalled_ledger_does_not_extend_original_menu_deadline() -> None:
         assert not controller.selection_allowed("call", valid=True)
     finally:
         release.set()
+
+
+async def test_slow_menu_allows_prior_reservation_and_rechecks_capacity_before_charge() -> None:
+    config = _config(global_concurrency_limit=1, budget_max_calls=2)
+    ledger = InMemoryDemoBudgetStore(config)
+    controller = DemoAdmissionController(config, budget_store=ledger)
+    assert await controller.admit_entry(caller_key="a", call_key="first") is None
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def prepare() -> tuple[tuple[str, str], ...]:
+        started.set()
+        await release.wait()
+        return (("1", "Guide"),)
+
+    second = asyncio.create_task(
+        controller.admit_entry(caller_key="b", call_key="second", load_menu=prepare)
+    )
+    try:
+        async with asyncio.timeout(1):
+            await started.wait()
+            assert not controller.selection_allowed("second", valid=True)
+            slot = await controller.reserve(call_key="first", persona_id="a", persona_version=1)
+            assert isinstance(slot, DemoReservation)
+    finally:
+        release.set()
+    assert await second is DemoRejectionReason.CAPACITY
+    assert not ledger.global_full()
+    assert not controller.selection_allowed("second", valid=True)
+
+
+async def test_menu_setup_cannot_extend_the_deadline_or_charge_after_expiry() -> None:
+    clock = FakeClock()
+    config = _config(budget_max_calls=1)
+    ledger = InMemoryDemoBudgetStore(config, clock=clock)
+    controller = DemoAdmissionController(config, budget_store=ledger, clock=clock)
+
+    async def prepare() -> tuple[tuple[str, str], ...]:
+        clock.advance(config.menu_timeout_seconds)
+        return (("1", "Guide"),)
+
+    assert await controller.admit_entry(caller_key="a", call_key="call", load_menu=prepare)
+    assert not ledger.global_full()
+    assert not controller.selection_allowed("call", valid=True)
+
+
+async def test_duplicate_entries_wait_only_for_the_same_call_and_share_the_charge() -> None:
+    config = _config(rate_limit_max_calls=1, budget_max_calls=3)
+    ledger = InMemoryDemoBudgetStore(config)
+    controller = DemoAdmissionController(config, budget_store=ledger)
+    started, release = asyncio.Event(), asyncio.Event()
+    loads = 0
+
+    async def prepare() -> tuple[tuple[str, str], ...]:
+        nonlocal loads
+        loads += 1
+        started.set()
+        await release.wait()
+        return (("1", "Guide"),)
+
+    async def admit() -> DemoRejectionReason | None:
+        return await controller.admit_entry(caller_key="a", call_key="one", load_menu=prepare)
+
+    first = asyncio.create_task(admit())
+    try:
+        async with asyncio.timeout(1):
+            await started.wait()
+            duplicate = asyncio.create_task(admit())
+            assert await controller.admit_entry(caller_key="b", call_key="two") is None
+            assert await controller.admit_entry(caller_key="b", call_key="two") is None
+            assert not duplicate.done()
+    finally:
+        release.set()
+    async with asyncio.timeout(1):
+        assert await asyncio.gather(first, duplicate) == [None, None]
+    assert controller.menu_options("one") == (("1", "Guide"),)
+    assert loads == 1
+    assert not ledger.global_full()
+
+
+async def test_late_selection_failure_does_not_cancel_a_concurrent_reservation() -> None:
+    config = _config(global_concurrency_limit=1)
+    controller = DemoAdmissionController(config, budget_store=InMemoryDemoBudgetStore(config))
+    assert await controller.admit_entry(caller_key="one", call_key="menu") is None
+    assert controller.selection_allowed("menu", valid=True)
+    assert controller.selection_allowed("menu", valid=True)
+    slot = await controller.reserve(call_key="menu", persona_id="guide", persona_version=1)
+    assert isinstance(slot, DemoReservation)
+    controller.reject_selection("menu")
+    assert controller.busy()
+    lease = await controller.claim(slot.token, call_key="menu")
+    assert lease is not None
+    assert await controller.claim(slot.token, call_key="menu") is None
+    await controller.release(lease)
+    assert not controller.busy()

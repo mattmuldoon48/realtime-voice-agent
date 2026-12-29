@@ -198,11 +198,12 @@ class AppSettings(BaseSettings):
     transcripts_table: str = "RealtimeVoiceAgentTranscriptTurns"
     transcript_retention_days: PositiveInt = 7
     store_phone_numbers: bool = False
-    persistence_queue_max_events: PositiveInt = 100
-    persistence_cleanup_timeout_seconds: PositiveFloat = 5.0
+    # Start enqueues creation and activation before the worker can run.
+    persistence_queue_max_events: int = Field(default=100, ge=2)
+    persistence_cleanup_timeout_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     persistence_max_attempts: PositiveInt = 3
-    persistence_retry_base_delay_seconds: PositiveFloat = 0.1
-    readiness_timeout_seconds: PositiveFloat = 5.0
+    persistence_retry_base_delay_seconds: float = Field(default=0.1, gt=0, le=1)
+    readiness_timeout_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     cloudwatch_enabled: bool = False
     cloudwatch_logs_enabled: bool = True
     cloudwatch_log_group: str = "/realtime-voice-agent/application"
@@ -214,7 +215,7 @@ class AppSettings(BaseSettings):
     telemetry_batch_max_items: PositiveInt = 100
     telemetry_flush_interval_seconds: PositiveFloat = 1.0
     telemetry_max_attempts: PositiveInt = 2
-    telemetry_cleanup_timeout_seconds: PositiveFloat = 5.0
+    telemetry_cleanup_timeout_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
 
     @field_validator(
         "aws_region",

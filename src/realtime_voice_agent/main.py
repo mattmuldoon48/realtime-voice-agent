@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
+from importlib.metadata import version
 from typing import cast
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -30,6 +31,8 @@ from realtime_voice_agent.demo import (
     DemoCallLease,
     DemoRejectionReason,
     keyed_demo_identifier,
+    load_demo_menu,
+    load_demo_persona,
 )
 from realtime_voice_agent.demo_status import DemoStatus
 from realtime_voice_agent.nova.aws_transport import AwsNovaSonicTransport
@@ -55,6 +58,8 @@ from realtime_voice_agent.persistence.errors import PersistenceError
 from realtime_voice_agent.persistence.ports import PersistenceStore
 from realtime_voice_agent.readiness import (
     ReadinessChecker,
+    ReadinessResult,
+    check_release,
     create_readiness_service,
 )
 from realtime_voice_agent.telephony.events import (
@@ -174,17 +179,39 @@ def create_app(
             await runtime_telemetry.close()
             configure_local_logging(level=config.log_level, service=config.service_name)
 
-    app = FastAPI(title="Real-Time Voice Agent", lifespan=lifespan)
+    app = FastAPI(
+        title="Real-Time Voice Agent",
+        version=version("realtime-voice-agent"),
+        lifespan=lifespan,
+    )
 
     @app.get("/health")
     async def health() -> dict[str, str]:
         config = _app_config(app)
         return {"status": "ok", "environment": config.app_env}
 
+    async def probe(*, ledger_checked: bool = False) -> ReadinessResult:
+        config = _app_demo_config(app)
+        # /demo-status already read the ledger. Deployment probes always read
+        # it, including when the demo is busy or the allowance is exhausted.
+        return await check_release(
+            timeout_seconds=_app_readiness_config(app).timeout_seconds,
+            get_checker=lambda: _app_readiness_checker(app),
+            load_menu=(
+                (lambda: load_demo_menu(config, _app_persistence_store(app)))
+                if config.enabled
+                else None
+            ),
+            check_ledger=(
+                _app_demo_admission(app).check_ledger
+                if config.enabled and not ledger_checked
+                else None
+            ),
+        )
+
     @app.get("/ready")
     async def ready() -> JSONResponse:
-        checker = await _app_readiness_checker(app)
-        result = await checker.check()
+        result = await probe()
         if not result.is_ready:
             _app_logger(app).info(
                 "readiness_check_failed",
@@ -200,12 +227,7 @@ def create_app(
         )
 
     async def demo_ready() -> bool:
-        checker = await _app_readiness_checker(app)
-        if not (await checker.check()).is_ready:
-            return False
-        # The menu also requires each of the four configured personas.
-        await _load_demo_persona_options(app)
-        return True
+        return (await probe(ledger_checked=True)).is_ready
 
     @app.get("/demo-status")
     async def demo_status() -> JSONResponse:
@@ -259,19 +281,19 @@ def create_app(
                         domain="caller",
                     ),
                     call_key=call_key,
+                    load_menu=lambda: load_demo_menu(demo_config, _app_persistence_store(app)),
                 )
+                # A failed write may have committed before the client saw an error.
+                if rejection is None or rejection is DemoRejectionReason.BUDGET:
+                    _app_demo_status(app).invalidate()
                 if rejection is not None:
                     logger.info("demo_call_entry_rejected", reason=rejection.value)
                     return _demo_rejection_response(
                         rate_limited=rejection is DemoRejectionReason.RATE_LIMIT
                     )
-                _app_demo_status(app).invalidate()
-                async with asyncio.timeout(admission.menu_remaining(call_key)):
-                    persona_options = await _load_demo_persona_options(app)
-            if admission.menu_remaining(call_key) <= 0:
-                raise TimeoutError
+                persona_options = admission.menu_options(call_key)
         except (PersistenceError, TimeoutError) as error:
-            admission.reject_entry(call_key)
+            _app_demo_status(app).invalidate()
             logger.error("demo_persona_menu_unavailable", error_type=type(error).__name__)
             return _demo_rejection_response()
         twiml = build_demo_menu_twiml(
@@ -329,9 +351,7 @@ def create_app(
             )
             async with asyncio.timeout(remaining):
                 if choice is None:
-                    persona_options = await _load_demo_persona_options(app)
-                    if admission.menu_remaining(call_key) <= 0:
-                        raise TimeoutError
+                    persona_options = admission.menu_options(call_key)
                     return Response(
                         content=build_demo_menu_twiml(
                             selection_url=f"{config.public_base_url}/select-persona",
@@ -342,19 +362,14 @@ def create_app(
                         ),
                         media_type="application/xml",
                     )
-                persona = await asyncio.to_thread(
-                    _app_persistence_store(app).get_persona,
-                    choice.persona_id,
-                )
-                if persona is None:
-                    raise PersistenceError("DEMO_PERSONA_UNAVAILABLE")
+                persona = await load_demo_persona(_app_persistence_store(app), choice.persona_id)
                 reservation = await admission.reserve(
                     call_key=call_key,
                     persona_id=persona.persona_id,
                     persona_version=persona.version,
                 )
         except (PersistenceError, TimeoutError) as error:
-            admission.reject_entry(call_key)
+            admission.reject_selection(call_key)
             _app_logger(app).error(
                 "demo_selected_persona_unavailable",
                 error_type=type(error).__name__,
@@ -451,10 +466,10 @@ def create_app(
                 if remaining <= 0:
                     raise TimeoutError
                 async with asyncio.timeout(remaining):
-                    selected_persona = await asyncio.to_thread(store.get_persona, lease.persona_id)
+                    selected_persona = await load_demo_persona(store, lease.persona_id)
                 if admission.remaining_duration(lease) <= 0:
                     raise TimeoutError
-                if selected_persona is None or selected_persona.version != lease.persona_version:
+                if selected_persona.version != lease.persona_version:
                     raise PersistenceError("DEMO_PERSONA_VERSION_UNAVAILABLE")
                 persona = selected_persona
         except (PersistenceError, TimeoutError) as error:
@@ -660,17 +675,6 @@ async def _enforce_demo_duration(
 ) -> None:
     await asyncio.sleep(duration_seconds)
     session.disconnect(CallTerminationReason.DEMO_TIME_LIMIT)
-
-
-async def _load_demo_persona_options(app: FastAPI) -> tuple[tuple[str, str], ...]:
-    store = _app_persistence_store(app)
-    options: list[tuple[str, str]] = []
-    for choice in _app_demo_config(app).persona_choices:
-        persona = await asyncio.to_thread(store.get_persona, choice.persona_id)
-        if persona is None:
-            raise PersistenceError("DEMO_PERSONA_UNAVAILABLE")
-        options.append((choice.digit, persona.name))
-    return tuple(options)
 
 
 def _demo_rejection_response(*, rate_limited: bool = False) -> Response:

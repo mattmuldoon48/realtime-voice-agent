@@ -124,17 +124,24 @@ class AwsNovaSonicTransport:
                 system_prompt=system_prompt,
             ):
                 await self._send(event)
-            for event in build_history_events(
-                prompt_name=self._ids.prompt_name,
-                history=history,
-            ):
-                await self._send(event)
+            await self._send_history(history)
             self._session_initialized = True
             self._state = transition_state(self._state, NovaSessionState.ACTIVE)
         except Exception:
             self._state = transition_state(self._state, NovaSessionState.FAILED)
             await self._close_input_stream()
             raise
+
+    async def _send_history(self, history: tuple[ConversationHistoryTurn, ...]) -> None:
+        for event in build_history_events(prompt_name=self._ids.prompt_name, history=history):
+            await self._send(event)
+
+    async def append_history(self, history: tuple[ConversationHistoryTurn, ...]) -> None:
+        """Finish noninteractive history before opening replacement audio input."""
+        self._require_state(NovaSessionState.ACTIVE)
+        if self._audio_started:
+            raise NovaProtocolError("Cannot append history after audio input starts")
+        await self._send_history(history)
 
     async def send_text(self, text: str) -> None:
         """Send an interactive cross-modal USER turn, including during audio input."""
@@ -171,6 +178,10 @@ class AwsNovaSonicTransport:
                 output = await stream.await_output()
                 result = await output[1].receive()
             except StopAsyncIteration:
+                return
+
+            # Smithy signals EOF with None. Polling again can spin without yielding.
+            if result is None:
                 return
 
             value = getattr(result, "value", None)

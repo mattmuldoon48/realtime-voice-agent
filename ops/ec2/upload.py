@@ -34,7 +34,7 @@ echo "$loaded" | grep -Fx 'Loaded image: realtime-voice-agent:ec2'
 image=$(docker image inspect realtime-voice-agent:ec2 --format '{{{{.Id}}}}')
 docker image inspect "$image" --format '{{{{.Architecture}}}}' | grep -x arm64
 docker run --rm --network host -e AWS_REGION=us-east-1 -e AWS_DEFAULT_REGION=us-east-1 \\
-  -e NOVA_USE_EC2_ROLE=true "$image" \\
+  -e NOVA_USE_EC2_ROLE=true -e APP_ENV=demo -e DEMO_MODE_ENABLED=true "$image" \\
   python -c 'from realtime_voice_agent.admin.cli import main; main()' preflight
 install -d -m 700 /var/lib/voice
 echo "$image" > /var/lib/voice/verified-image.tmp

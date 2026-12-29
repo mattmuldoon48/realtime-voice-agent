@@ -30,6 +30,14 @@ _SENSITIVE_KEY_PARTS: Final = (
     "transcript",
 )
 _SENSITIVE_EXACT_KEYS: Final = frozenset({"audio", "headers", "payload", "text"})
+_USAGE_COUNTERS: Final = frozenset(
+    {
+        "nova_input_speech_tokens",
+        "nova_input_text_tokens",
+        "nova_output_speech_tokens",
+        "nova_output_text_tokens",
+    }
+)
 
 
 type CloudLogSink = Callable[[dict[str, object]], bool]
@@ -70,7 +78,13 @@ def get_logger(*, service: str = _DEFAULT_SERVICE) -> FilteringBoundLogger:
 
 def sanitize_event(event: Mapping[str, object]) -> dict[str, object]:
     """Return a recursively sanitized copy of one structured log event."""
-    return {key: _sanitize_value(key, value) for key, value in event.items()}
+    # Only the aggregate counters emitted by CallSession may bypass token redaction.
+    return {
+        key: value
+        if key in _USAGE_COUNTERS and type(value) is int and 0 <= value <= 2**63 - 1
+        else _sanitize_value(key, value)
+        for key, value in event.items()
+    }
 
 
 def emit_local_event(
@@ -129,18 +143,17 @@ def _sanitize_value(key: str, value: object) -> object:
     if _is_sensitive_key(normalized_key):
         return _REDACTED
     if isinstance(value, Mapping):
-        return sanitize_event(cast(Mapping[str, object], value))
+        return {
+            name: _sanitize_value(name, item)
+            for name, item in value.items()
+            if isinstance(name, str)
+        }
     if isinstance(value, (list, tuple)):
-        return [
-            sanitize_event(cast(Mapping[str, object], item)) if isinstance(item, Mapping) else item
-            for item in value
-        ]
+        return [_sanitize_value(key, item) for item in value]
     return value
 
 
 def _is_sensitive_key(normalized_key: str) -> bool:
-    if normalized_key.endswith(("_bytes", "_frames", "_events")):
-        return False
     return normalized_key in _SENSITIVE_EXACT_KEYS or any(
         part in normalized_key for part in _SENSITIVE_KEY_PARTS
     )

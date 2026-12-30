@@ -8,7 +8,7 @@ import hmac
 import secrets
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
@@ -19,9 +19,30 @@ from realtime_voice_agent.persistence.demo_budget import (
     DemoBudgetError,
     DemoBudgetStore,
 )
+from realtime_voice_agent.persistence.errors import PersistenceError
+from realtime_voice_agent.persistence.models import Persona
+from realtime_voice_agent.persistence.ports import PersonaRepository
 
+type MenuOptions = tuple[tuple[str, str], ...]
 type Clock = Callable[[], float]
 type TokenFactory = Callable[[], str]
+
+
+async def load_demo_persona(store: PersonaRepository, persona_id: str) -> Persona:
+    """Verify the requested identity at menu, selection and media startup."""
+    persona = await asyncio.to_thread(store.get_persona, persona_id)
+    if persona is None or persona.persona_id != persona_id:
+        raise PersistenceError("DEMO_PERSONA_UNAVAILABLE")
+    return persona
+
+
+async def load_demo_menu(config: DemoRuntimeConfig, store: PersonaRepository) -> MenuOptions:
+    """Resolve every configured digit before offering a menu or reporting readiness."""
+    options: list[tuple[str, str]] = []
+    for choice in config.persona_choices:
+        persona = await load_demo_persona(store, choice.persona_id)
+        options.append((choice.digit, persona.name))
+    return tuple(options)
 
 
 class DemoRejectionReason(StrEnum):
@@ -58,6 +79,7 @@ class _Entry:
     deadline: float
     menu_deadline: float
     forget_at: float
+    options: MenuOptions = ()
     attempts: int = 0
     failed: bool = False
     reservation: str | None = None
@@ -91,6 +113,8 @@ class DemoAdmissionController:
         self._budget = budget_store
         self._clock = clock or time.monotonic
         self._token_factory = token_factory or (lambda: secrets.token_urlsafe(24))
+        # Only retries for the same call wait for an in-flight menu lookup.
+        self._preparing: dict[str, asyncio.Event] = {}
         self._lock = asyncio.Lock()
         self._budget_epoch = 0
         self._caller_attempts: dict[str, deque[float]] = {}
@@ -101,6 +125,10 @@ class DemoAdmissionController:
     def busy(self) -> bool:
         """Read local capacity on the event loop without pruning or claiming slots."""
         return self._at_capacity(self._clock())
+
+    async def check_ledger(self) -> None:
+        """Read and validate the ledger even when all media slots are in use."""
+        await asyncio.to_thread(self._budget.global_full)
 
     async def availability(self) -> Literal["available", "busy", "daily_limit"]:
         """Snapshot public capacity without taking a slot or checking a caller."""
@@ -124,10 +152,14 @@ class DemoAdmissionController:
         *,
         caller_key: str,
         call_key: str,
+        load_menu: Callable[[], Awaitable[MenuOptions]] | None = None,
     ) -> DemoRejectionReason | None:
-        """Charge the original entry once, preserving deadlines on webhook retries."""
+        """Check eligibility, prepare the menu, then charge once under the original deadline."""
         entered_at = self._clock()
-        async with self._lock:
+        while (pending := self._preparing.get(call_key)) is not None:
+            await pending.wait()
+        self._preparing[call_key] = asyncio.Event()
+        try:
             now = self._clock()
             self._cleanup(now)
             existing = self._entries.get(call_key)
@@ -149,44 +181,58 @@ class DemoAdmissionController:
                 forget_at=entered_at
                 + max(self._config.budget_window_seconds, self._config.max_call_duration_seconds),
             )
-            self._entries[call_key] = entry
+            # Do not expose this entry to selection callbacks until the write succeeds.
+            remaining = entry.menu_deadline - now
+            if remaining <= 0:
+                return DemoRejectionReason.INVALID_ENTRY
             try:
-                remaining = entry.menu_deadline - now
-                if remaining <= 0:
-                    entry.failed = True
-                    return DemoRejectionReason.INVALID_ENTRY
                 async with asyncio.timeout(remaining):
                     availability = await asyncio.to_thread(
                         self._budget.check, call_key, caller_key=caller_key
                     )
                     if availability is BudgetAvailability.ADMITTED:
-                        entry.failed = True
                         return DemoRejectionReason.INVALID_ENTRY
-                    if availability in (BudgetAvailability.FULL, BudgetAvailability.CALLER_FULL):
-                        # No admission took place, so a later attempt may retry.
-                        self._entries.pop(call_key)
-                        if availability is BudgetAvailability.CALLER_FULL:
-                            return DemoRejectionReason.RATE_LIMIT
+                    if availability is BudgetAvailability.CALLER_FULL:
+                        return DemoRejectionReason.RATE_LIMIT
+                    if availability is not BudgetAvailability.AVAILABLE:
                         return DemoRejectionReason.BUDGET
-                    self._budget_epoch += 1
-                    admitted = await asyncio.to_thread(
-                        self._budget.admit, call_key, caller_key=caller_key
-                    )
+                    if load_menu is not None:
+                        entry.options = await load_menu()
+                        if not entry.options:
+                            raise PersistenceError("DEMO_PERSONA_UNAVAILABLE")
+                    async with self._lock:
+                        # An existing selection may have taken the last slot during setup.
+                        now = self._clock()
+                        if now >= entry.menu_deadline:
+                            raise TimeoutError
+                        if self._at_capacity(now):
+                            return DemoRejectionReason.CAPACITY
+                        self._budget_epoch += 1
+                        admitted = await asyncio.to_thread(
+                            self._budget.admit, call_key, caller_key=caller_key
+                        )
                 if not admitted:
-                    self._entries.pop(call_key)
                     return DemoRejectionReason.BUDGET
-            except asyncio.CancelledError:
-                # A thread already writing to DynamoDB can finish after cancellation.
+            except (Exception, asyncio.CancelledError) as error:
+                # A cancelled thread may still commit. Never reopen a failed setup.
                 entry.failed = True
-                raise
-            except Exception:
-                # Includes uncertain writes/timeouts: never authorize from a fallback.
-                entry.failed = True
+                self._entries[call_key] = entry
+                if isinstance(error, (asyncio.CancelledError, PersistenceError)):
+                    raise
                 return DemoRejectionReason.BUDGET
+            self._entries[call_key] = entry
             if self.menu_remaining(call_key) <= 0:
                 entry.failed = True
                 return DemoRejectionReason.INVALID_ENTRY
             return None
+        finally:
+            self._preparing.pop(call_key).set()
+
+    def menu_options(self, call_key: str) -> MenuOptions:
+        """Webhook retries reuse the original labels, without another read or charge."""
+        if self.menu_remaining(call_key) <= 0:
+            raise TimeoutError
+        return self._entries[call_key].options
 
     def menu_remaining(self, call_key: str) -> float:
         """Read remaining menu time without changing admission or retry counts."""
@@ -213,13 +259,11 @@ class DemoAdmissionController:
                 return False
         return True
 
-    def reject_entry(self, call_key: str) -> None:
-        """Permanently invalidate a failed menu/setup within the replay window."""
+    def reject_selection(self, call_key: str) -> None:
+        """A late failing callback must not revoke a concurrent successful selection."""
         entry = self._entries.get(call_key)
-        if entry is not None:
+        if entry is not None and entry.reservation is None:
             entry.failed = True
-            if entry.reservation is not None:
-                self._pending.pop(entry.reservation, None)
 
     def selection_remaining(self, call_key: str) -> float:
         entry = self._entries.get(call_key)

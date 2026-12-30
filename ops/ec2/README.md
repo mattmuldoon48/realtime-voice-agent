@@ -7,7 +7,7 @@ A systemd unit runs the non-root Docker image on the host network with IMDSv2 re
 ## Limits and privacy
 
 - One simultaneous reservation or media session. Callers select one of four personas from the keypad menu.
-- Each accepted initial webhook uses a slot, even when the caller hangs up at the menu. DynamoDB permits three admissions per caller and ten total over a rolling 24 hours. Signed retries of a call do not consume extra slots. The separate hourly attempt limit resets on restart.
+- The worker checks the menu before charging an admission. Each accepted initial webhook uses a slot, even when the caller hangs up at the menu. DynamoDB permits three admissions per caller and ten total over a rolling 24 hours. Signed retries of a call do not consume extra slots. The separate hourly attempt limit resets on restart.
 - The three-minute deadline starts at the menu. Twilio can bill time spent playing notices or rejection messages. These limits cannot guarantee a maximum phone bill.
 - The app stores session metadata and keyed admission identifiers. Phone-number storage and transcript-content writes are disabled. Twilio maintains its own call records. This configuration uses bounded local logs instead of publishing custom CloudWatch metrics.
 - Use one application worker. Pending menu selections and active sessions are held in memory. Keep a fallback greeting independent of the instance if uninterrupted phone availability is required.
@@ -26,7 +26,7 @@ curl --fail --max-time 10 "https://$DOMAIN/demo-status"
 curl -sS -o /dev/null -w '%{http_code}\n' -X POST "https://$DOMAIN/voice"
 ```
 
-The three GET requests should return 200 and the unsigned POST should return 403. The public `/demo-status` endpoint reports `available`, `busy`, `daily_limit` or `unknown` with anonymous worker totals. Only that endpoint permits cross-origin browser reads from the portfolio origin. The website polls every 30 seconds while visible. The worker shares dependency checks for 15 seconds and checks local occupancy immediately. Status reads never open a call, consume an admission or invoke the model. The normal readiness check and each configured persona must be available for a green indicator. Caller-specific limits still apply.
+The three GET requests should return 200 and the unsigned POST should return 403. The public `/demo-status` endpoint reports `available`, `busy`, `daily_limit` or `unknown` with anonymous worker totals. Only that endpoint permits cross-origin browser reads from the portfolio origin. The website polls every 30 seconds while visible. The worker shares dependency checks for 15 seconds and checks local occupancy immediately. Status reads never open a call, consume an admission or invoke the model. The demo readiness check requires the configured personas and a readable admission ledger. A full ledger can still pass readiness because the daily cap is a separate availability condition. Caller-specific limits still apply.
 
 The [measurement definitions](../../README.md) distinguish simulated checks from live calls. The public sample window lives in memory. Restarting the worker resets those counters. Admission budgets survive restarts. Check for any active telephone calls and recent admissions before replacement.
 
@@ -44,14 +44,22 @@ docker save realtime-voice-agent:ec2 | gzip > "$archive"
 uv run --frozen python ops/ec2/upload.py "$archive"
 ```
 
-Verify that upload and preflight succeeded. Only then replace the worker.
+The upload runs the image preflight with `APP_ENV=demo` and `DEMO_MODE_ENABLED=true`. It checks the four menu entries and performs a read-only check of the admission ledger before staging the new image ID. A failed preflight leaves any earlier staging ID in place. Confirm that this upload succeeded before replacing the worker.
 
 ```bash
 uv run --frozen python ops/ec2/install.py --replace
 rm -f "$archive"
 ```
 
-The running unit pins the approved image ID. Staging a new image does not change what boots until the installation step. The upload script stages a digest-checked archive in the private stack bucket. A lifecycle rule expires staged releases after one day. Recheck both endpoints and a real call. Rebuild a known working revision and repeat these steps if an update fails. Refresh the running process after changing the signing parameter. The Twilio webhook stays the same for application-only updates.
+The installer runs a standalone Python 3.9+ script on the instance through Systems Manager. First installation requires an empty destination. `--replace` requires the previous launcher, environment file and unit. The installer checks both Docker images and confirms that `voice-demo` is running the image pinned by the installed `host.env`. If the container is stopped, missing or running another image, replacement stops before writing release files or restarting the service. Reconcile the running container and the installed configuration before retrying. Once the checks pass, the installer saves the previous files in `/var/lib/voice/pending-release` before changing the service. Avoid overlapping uploads or pruning local images during the rollout.
+
+The installer allows 135 seconds for the candidate and another 135 for recovery inside a 300-second execution timeout. For both candidate and recovery, it requires a local HTTP 200 from `/ready`, then verifies that Docker reports `State.Running=true` and the expected image ID for `voice-demo`. Check the public endpoints and make a short call after an update. The Twilio webhook stays the same for application-only updates. Refresh the worker after changing the signing parameter.
+
+### Recover from an installation failure
+
+- If the candidate fails during replacement, the installer restores the saved launcher, `host.env` including the previous image ID, and systemd unit. It restarts the worker and repeats the local checks. A successful recovery still reports a failed update. Verify public availability and fix the candidate before retrying. A failed first install instead attempts to disable and remove its new service.
+- If recovery fails or the command is interrupted, inspect the command status, service, container image ID and pending files through Systems Manager. The pending directory blocks further installs. After confirming the command has stopped, use the saved files to recover a complete previous release if necessary. Verify readiness and the image ID before archiving the pending directory outside the application path. A hard host failure can interrupt automatic recovery.
+- The running unit pins its image through `/opt/voice/host.env`. Recovery leaves `/var/lib/voice/verified-image` pointing to the staged image, so upload the corrected image again before retrying. Staged archives in the private stack bucket expire after one day. Rollback only covers local release files and the image selection. It cannot reverse changes to the signing parameter, DynamoDB or upstream services.
 
 ## Resource map for a fresh environment
 

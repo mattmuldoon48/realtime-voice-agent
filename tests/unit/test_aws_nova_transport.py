@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from smithy_aws_core.identity import ContainerCredentialsResolver, IdentityChain
+from smithy_aws_event_stream.aio import AWSEventReceiver
+from smithy_core.aio.types import AsyncBytesReader
 from smithy_http import Fields
 from smithy_http.aio import HTTPResponse
 
@@ -19,9 +21,11 @@ from realtime_voice_agent.nova.aws_transport import (
 )
 from realtime_voice_agent.nova.events import (
     CompletionEnded,
+    NovaProtocolError,
     NovaSessionState,
     OutputAudio,
 )
+from realtime_voice_agent.transcript import ConversationHistoryTurn, ConversationRole
 
 
 @pytest.fixture
@@ -234,3 +238,73 @@ async def test_events_stop_on_empty_sdk_result_after_close(
 
     assert events == []
     assert stream.await_output_calls == 1
+
+
+@pytest.mark.parametrize(
+    "state", [NovaSessionState.ACTIVE, NovaSessionState.CLOSING, NovaSessionState.CLOSED]
+)
+async def test_sdk_eof_ends_reader_without_polling(
+    config: NovaRuntimeConfig,
+    state: NovaSessionState,
+) -> None:
+    class GuardedReceiver(AWSEventReceiver):
+        reads = 0
+
+        async def receive(self) -> object:
+            # Repeated already-resolved awaits can starve even an asyncio timeout.
+            self.reads += 1
+            assert self.reads == 1, "reader polled Smithy after EOF"
+            return await super().receive()
+
+    receiver = GuardedReceiver(payload_codec=None, source=AsyncBytesReader(b""), deserializer=None)
+    stream = AsyncMock()
+    stream.await_output.return_value = (None, receiver)
+    transport = AwsNovaSonicTransport(config)
+    transport._state = state
+    transport._stream = stream
+
+    assert [event async for event in transport.events()] == []
+    assert receiver.reads == 1
+
+
+async def test_empty_event_before_payload_is_not_eof(config: NovaRuntimeConfig) -> None:
+    receiver = AsyncMock()
+    receiver.receive.side_effect = [
+        SimpleNamespace(value=None),
+        SimpleNamespace(value=SimpleNamespace(bytes_=b'{"event":{"completionEnd":{}}}')),
+        None,
+        AssertionError("reader polled Smithy after EOF"),
+    ]
+    stream = AsyncMock()
+    stream.await_output.return_value = (None, receiver)
+    transport = AwsNovaSonicTransport(config)
+    transport._state = NovaSessionState.ACTIVE
+    transport._stream = stream
+
+    assert [event async for event in transport.events()] == [CompletionEnded()]
+
+
+async def test_late_history_keeps_speaker_order_and_cannot_follow_audio(
+    config: NovaRuntimeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport = AwsNovaSonicTransport(config)
+    transport._state = NovaSessionState.ACTIVE
+    sent = AsyncMock()
+    monkeypatch.setattr(transport, "_send", sent)
+    turns = (
+        ConversationHistoryTurn(ConversationRole.USER, "Question", "u"),
+        ConversationHistoryTurn(ConversationRole.ASSISTANT, "Answer", "a"),
+    )
+    await transport.append_history(turns)
+    await transport.start_audio_input()
+    with pytest.raises(NovaProtocolError, match="after audio"):
+        await transport.append_history(turns)
+    events = [json.loads(call.args[0])["event"] for call in sent.await_args_list]
+    assert len(events) == 7
+    for index, turn in enumerate(turns):
+        start, text, end = events[index * 3 : index * 3 + 3]
+        assert start["contentStart"]["role"] == turn.role.value
+        assert start["contentStart"]["interactive"] is False
+        assert text["textInput"]["content"] == turn.text
+        assert start["contentStart"]["contentName"] == end["contentEnd"]["contentName"]
+    assert events[-1]["contentStart"]["type"] == "AUDIO"

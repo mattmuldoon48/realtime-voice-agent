@@ -19,12 +19,17 @@ from realtime_voice_agent.config import (
     PersistenceRuntimeConfig,
     ReadinessRuntimeConfig,
 )
+from realtime_voice_agent.demo import MenuOptions, load_demo_menu
+from realtime_voice_agent.persistence.demo_budget import DynamoDemoBudgetStore
 from realtime_voice_agent.persistence.dynamodb import DynamoPersistenceStore
 from realtime_voice_agent.persistence.errors import PersistenceError
 from realtime_voice_agent.persistence.models import Persona, TranscriptView
 from realtime_voice_agent.persistence.ports import PersonaRepository, SessionRepository
 from realtime_voice_agent.readiness import (
     ReadinessChecker,
+    ReadinessResult,
+    check_release,
+    create_menu_probe_store,
     create_readiness_service,
 )
 
@@ -83,7 +88,7 @@ class PersonaCatalog(BaseModel):
 def run(
     argv: Sequence[str] | None = None,
     *,
-    store_factory: StoreFactory = DynamoPersistenceStore,
+    store_factory: StoreFactory | None = None,
     readiness_factory: ReadinessFactory = create_readiness_service,
 ) -> int:
     """Run one local administration command and return a process status."""
@@ -93,14 +98,10 @@ def run(
         settings = AppSettings()
         config = settings.to_persistence_runtime_config()
         if args.resource == "preflight":
-            checker = readiness_factory(
-                settings.to_readiness_runtime_config(),
-                config,
-            )
-            result = asyncio.run(checker.check())
+            result = asyncio.run(_preflight(settings, config, store_factory, readiness_factory))
             print(json.dumps(result.to_document(), sort_keys=True))
             return 0 if result.is_ready else 1
-        store = store_factory(config)
+        store = (store_factory or DynamoPersistenceStore)(config)
         output = _dispatch(args, store)
     except (
         ConfigurationError,
@@ -114,6 +115,37 @@ def run(
     if output is not None:
         print(json.dumps(output, indent=2, sort_keys=True))
     return 0
+
+
+async def _preflight(
+    settings: AppSettings,
+    persistence: PersistenceRuntimeConfig,
+    store_factory: StoreFactory | None,
+    readiness_factory: ReadinessFactory,
+) -> ReadinessResult:
+    readiness = settings.to_readiness_runtime_config()
+    demo = settings.to_demo_runtime_config()
+
+    def read_ledger() -> None:
+        ledger = DynamoDemoBudgetStore(persistence, demo, environment=settings.app_env)
+        ledger.global_full()
+
+    async def check_ledger() -> None:
+        await asyncio.to_thread(read_ledger)
+
+    async def load_menu() -> MenuOptions:
+        if store_factory is None:
+            store = await asyncio.to_thread(create_menu_probe_store, readiness, persistence)
+        else:
+            store = await asyncio.to_thread(store_factory, persistence)
+        return await load_demo_menu(demo, store)
+
+    return await check_release(
+        timeout_seconds=readiness.timeout_seconds,
+        get_checker=lambda: asyncio.to_thread(readiness_factory, readiness, persistence),
+        load_menu=load_menu if demo.enabled else None,
+        check_ledger=check_ledger if demo.enabled else None,
+    )
 
 
 def main() -> None:

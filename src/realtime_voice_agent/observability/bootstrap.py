@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol, cast
 
@@ -57,7 +59,12 @@ def bootstrap_observability(
     logs_client: BootstrapLogsClient,
     metrics_client: BootstrapMetricsClient,
 ) -> BootstrapResult:
-    """Create or update the required log resources, alarms, and dashboard."""
+    """Create missing alarms and refresh the log resources and dashboard."""
+    failure_alarm, first_audio_alarm = alarm_names(config)
+    defaults = _alarm_defaults(config)
+    # PutMetricAlarm replaces the entire alarm. Never rewrite an existing alarm
+    # from templates, even if it differs from the original defaults.
+    before = _inspect_alarms(metrics_client, defaults)
     _create_log_group_if_needed(logs_client, config.log_group)
     logs_client.put_retention_policy(
         logGroupName=config.log_group,
@@ -65,42 +72,15 @@ def bootstrap_observability(
     )
     _create_log_stream_if_needed(logs_client, config.log_group, config.log_stream)
 
-    failure_alarm, first_audio_alarm = alarm_names(config)
-    metrics_client.put_metric_alarm(
-        AlarmName=failure_alarm,
-        AlarmDescription="At least one voice call failed in five minutes",
-        ActionsEnabled=False,
-        Namespace=config.metric_namespace,
-        MetricName="CallsFailed",
-        Dimensions=_dimensions(config.environment, "Call", outcome="FAILED"),
-        Statistic="Sum",
-        Period=300,
-        EvaluationPeriods=1,
-        DatapointsToAlarm=1,
-        Threshold=1.0,
-        ComparisonOperator="GreaterThanOrEqualToThreshold",
-        TreatMissingData="notBreaching",
-        Unit="Count",
-    )
-    metrics_client.put_metric_alarm(
-        AlarmName=first_audio_alarm,
-        AlarmDescription="Call start to first Nova audio exceeds three seconds",
-        ActionsEnabled=False,
-        Namespace=config.metric_namespace,
-        MetricName="CallStartToFirstAudioMs",
-        Dimensions=_dimensions(config.environment, "Call"),
-        Statistic="Maximum",
-        Period=300,
-        EvaluationPeriods=1,
-        DatapointsToAlarm=1,
-        Threshold=3_000.0,
-        ComparisonOperator="GreaterThanThreshold",
-        TreatMissingData="notBreaching",
-        Unit="Milliseconds",
-    )
-    response = metrics_client.describe_alarms(AlarmNames=[failure_alarm, first_audio_alarm])
-    alarms = response.get("MetricAlarms", [])
-    alarm_count = len(alarms) if isinstance(alarms, list) else 0
+    for name, definition in defaults.items():
+        if name not in before:
+            metrics_client.put_metric_alarm(AlarmName=name, **definition)
+    verified = _inspect_alarms(metrics_client, defaults)
+    for name, definition in defaults.items():
+        expected = before[name] if name in before else _alarm_settings(definition)
+        if verified.get(name) != expected:
+            raise RuntimeError("CloudWatch alarm verification failed")
+
     dashboard = build_reliability_dashboard(config)
     name = dashboard_name(config)
     dashboard_body = json.dumps(dashboard, separators=(",", ":"), sort_keys=True)
@@ -122,7 +102,7 @@ def bootstrap_observability(
         metric_namespace=config.metric_namespace,
         failure_alarm=failure_alarm,
         first_audio_alarm=first_audio_alarm,
-        inspected_alarm_count=alarm_count,
+        inspected_alarm_count=len(verified),
         dashboard_name=name,
         dashboard_widget_count=len(cast(list[object], dashboard["widgets"])),
     )
@@ -132,6 +112,116 @@ def alarm_names(config: ObservabilityRuntimeConfig) -> tuple[str, str]:
     """Return stable environment-scoped demo alarm names."""
     prefix = f"{config.service_name}-{config.environment}"
     return f"{prefix}-call-failures", f"{prefix}-call-start-to-first-audio"
+
+
+def _alarm_defaults(config: ObservabilityRuntimeConfig) -> dict[str, dict[str, object]]:
+    failure, latency = alarm_names(config)
+    common = {
+        "ActionsEnabled": False,
+        "Namespace": config.metric_namespace,
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "DatapointsToAlarm": 1,
+        "TreatMissingData": "notBreaching",
+    }
+    return {
+        failure: {
+            **common,
+            "AlarmDescription": "At least one voice call failed in five minutes",
+            "MetricName": "CallsFailed",
+            "Dimensions": _dimensions(config.environment, "Call", outcome="FAILED"),
+            "Statistic": "Sum",
+            "Threshold": 1.0,
+            "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+            "Unit": "Count",
+        },
+        latency: {
+            **common,
+            "AlarmDescription": "Call start to first Nova audio exceeds three seconds",
+            "MetricName": "CallStartToFirstAudioMs",
+            "Dimensions": _dimensions(config.environment, "Call"),
+            "Statistic": "Maximum",
+            "Threshold": 3_000.0,
+            "ComparisonOperator": "GreaterThanThreshold",
+            "Unit": "Milliseconds",
+        },
+    }
+
+
+def _inspect_alarms(
+    client: BootstrapMetricsClient,
+    defaults: dict[str, dict[str, object]],
+) -> dict[str, dict[str, object]]:
+    """Reject incomplete reads or conflicting identities before any alarm write."""
+    response = client.describe_alarms(AlarmNames=list(defaults))
+    rows = response.get("MetricAlarms")
+    if not isinstance(rows, list) or response.get("NextToken"):
+        raise RuntimeError("Incomplete CloudWatch alarm inspection")
+    inspected: dict[str, dict[str, object]] = {}
+    for alarm in rows:
+        name = alarm.get("AlarmName") if isinstance(alarm, Mapping) else None
+        if not isinstance(name, str) or name not in defaults or name in inspected:
+            raise RuntimeError("Unexpected CloudWatch alarm identity")
+        spec = defaults[name]
+        dimensions = alarm.get("Dimensions")
+        expected = cast(list[dict[str, str]], spec["Dimensions"])
+        if (
+            alarm.get("Namespace") != spec["Namespace"]
+            or alarm.get("MetricName") != spec["MetricName"]
+            or not isinstance(dimensions, list)
+            or len(dimensions) != len(expected)
+            or any(d not in dimensions for d in expected)
+            or alarm.get("Metrics")
+            or alarm.get("ThresholdMetricId")
+        ):
+            raise RuntimeError("Existing CloudWatch alarm targets a different metric")
+        inspected[name] = _alarm_settings(alarm)
+    return inspected
+
+
+def _alarm_settings(alarm: Mapping[str, object]) -> dict[str, object]:
+    """Compare operator settings, ignoring changing alarm state and action order."""
+    threshold = alarm.get("Threshold")
+    if (
+        not isinstance(alarm.get("ActionsEnabled"), bool)
+        or isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(threshold)
+        or not alarm.get("ComparisonOperator")
+        or not (alarm.get("Statistic") or alarm.get("ExtendedStatistic"))
+        or any(
+            type(n) is not int or n <= 0
+            for n in (alarm.get("Period"), alarm.get("EvaluationPeriods"))
+        )
+    ):
+        raise RuntimeError("Incomplete CloudWatch alarm configuration")
+    fields = (
+        "ActionsEnabled",
+        "AlarmDescription",
+        "Unit",
+        "Statistic",
+        "ExtendedStatistic",
+        "Period",
+        "EvaluationPeriods",
+        "DatapointsToAlarm",
+        "Threshold",
+        "ComparisonOperator",
+        "TreatMissingData",
+        "EvaluationCriteria",
+        "EvaluationInterval",
+    )
+    settings = {field: deepcopy(alarm.get(field)) for field in fields}
+    # A read may spell out defaults omitted from PutMetricAlarm.
+    settings["EvaluationWindow"] = deepcopy(alarm.get("EvaluationWindow", {"SlidingWindow": {}}))
+    settings["EvaluateLowSampleCountPercentile"] = alarm.get(
+        "EvaluateLowSampleCountPercentile", "evaluate"
+    )
+    for action in ("AlarmActions", "OKActions", "InsufficientDataActions"):
+        targets = alarm.get(action, [])
+        if not isinstance(targets, list) or not all(isinstance(t, str) and t for t in targets):
+            raise RuntimeError("Invalid CloudWatch notification configuration")
+        settings[action] = sorted(targets)
+    return settings
 
 
 def dashboard_name(config: ObservabilityRuntimeConfig) -> str:
@@ -241,7 +331,9 @@ def run(argv: Sequence[str] | None = None) -> int:
     """Run the local observability administration command."""
     parser = argparse.ArgumentParser(prog="realtime-voice-observability")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("bootstrap", help="create/update CloudWatch logs and alarms")
+    subparsers.add_parser(
+        "bootstrap", help="create missing alarms and refresh CloudWatch logs and dashboard"
+    )
     args = parser.parse_args(argv)
     if args.command != "bootstrap":
         parser.error("unsupported command")

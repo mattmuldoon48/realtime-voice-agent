@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Final, cast
@@ -47,8 +48,10 @@ class DynamoPersistenceStore:
         config: PersistenceRuntimeConfig,
         *,
         client: Any | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._config = config
+        self._clock = clock
         if client is None:
             try:
                 client = boto3.Session(
@@ -407,60 +410,91 @@ class DynamoPersistenceStore:
         """Retrieve session metadata and final turns by session ID or Twilio call SID."""
         if (session_id is None) == (call_sid is None):
             raise ValueError("provide exactly one of session_id or call_sid")
+        # Use the same retention cutoff across both lookup paths and every page.
+        now = int(self._clock())
         if session_id is None:
             if call_sid is None:
                 raise ValueError("call_sid is required")
-            session = self._session_for_call_sid(call_sid)
+            session = self._session_for_call_sid(call_sid, now)
             session_id = _required_str(session, "session_id")
         else:
+            if session_id.startswith("demo-budget#"):
+                raise PersistenceNotFoundError("SESSION_NOT_FOUND")
             loaded = self._get_item(
                 self._config.sessions_table,
                 {"session_id": session_id},
                 operation="SESSION_GET_FAILED",
             )
-            if loaded is None:
+            if loaded is None or not self._retained_session(loaded, now):
                 raise PersistenceNotFoundError("SESSION_NOT_FOUND")
             session = loaded
-        try:
-            response = cast(
-                dict[str, object],
-                self._client.query(
-                    TableName=self._config.transcripts_table,
-                    KeyConditionExpression="session_id = :session_id",
-                    ExpressionAttributeValues=self._serialize_item({":session_id": session_id}),
-                    ScanIndexForward=True,
-                    ConsistentRead=True,
-                ),
-            )
-        except ClientError as error:
-            raise _persistence_error("TRANSCRIPT_GET_FAILED", error) from error
-        raw_items = cast(list[Mapping[str, object]], response.get("Items", []))
-        turns = tuple(
-            sorted(
-                (_transcript_from_item(self._deserialize_item(item)) for item in raw_items),
-                key=lambda turn: turn.turn_number,
-            )
+        items = self._query_items(
+            operation="TRANSCRIPT_GET_FAILED",
+            TableName=self._config.transcripts_table,
+            KeyConditionExpression="session_id = :session_id",
+            FilterExpression="expires_at > :now",
+            ExpressionAttributeValues=self._serialize_item(
+                {":session_id": session_id, ":now": now}
+            ),
+            ScanIndexForward=True,
+            ConsistentRead=True,
         )
-        return TranscriptView(session=session, turns=turns)
+        turns = (
+            _transcript_from_item(item)
+            for item in items
+            if _required_int(item, _TTL_ATTRIBUTE) > now
+        )
+        return TranscriptView(
+            session=session, turns=tuple(sorted(turns, key=lambda turn: turn.turn_number))
+        )
 
-    def _session_for_call_sid(self, call_sid: str) -> dict[str, object]:
-        try:
-            response = cast(
-                dict[str, object],
-                self._client.query(
-                    TableName=self._config.sessions_table,
-                    IndexName=_CALL_SID_INDEX,
-                    KeyConditionExpression="call_sid = :call_sid",
-                    ExpressionAttributeValues=self._serialize_item({":call_sid": call_sid}),
-                ),
-            )
-        except ClientError as error:
-            raise _persistence_error("SESSION_LOOKUP_FAILED", error) from error
-        raw_items = cast(list[Mapping[str, object]], response.get("Items", []))
-        if not raw_items:
+    def _retained_session(self, item: Mapping[str, object], now: int) -> bool:
+        if not item.get("call_sid") or _required_str(item, "session_id").startswith("demo-budget#"):
+            return False
+        if _TTL_ATTRIBUTE in item:
+            return _required_int(item, _TTL_ATTRIBUTE) > now
+        # Legacy session metadata may lack an explicit TTL. Never retain it indefinitely.
+        started_at = _required_datetime(item, "started_at")
+        return int(started_at.timestamp()) + self._config.transcript_retention_days * 86_400 > now
+
+    def _session_for_call_sid(self, call_sid: str, now: int) -> dict[str, object]:
+        items = self._query_items(
+            operation="SESSION_LOOKUP_FAILED",
+            TableName=self._config.sessions_table,
+            IndexName=_CALL_SID_INDEX,
+            KeyConditionExpression="call_sid = :call_sid",
+            FilterExpression="attribute_not_exists(expires_at) OR expires_at > :now",
+            ExpressionAttributeValues=self._serialize_item({":call_sid": call_sid, ":now": now}),
+        )
+        latest = max(
+            (item for item in items if self._retained_session(item, now)),
+            key=lambda item: (
+                _required_datetime(item, "started_at"),
+                _required_str(item, "session_id"),
+            ),
+            default=None,
+        )
+        if latest is None:
             raise PersistenceNotFoundError("SESSION_NOT_FOUND")
-        sessions = [self._deserialize_item(item) for item in raw_items]
-        return max(sessions, key=lambda item: _required_str(item, "started_at"))
+        return latest
+
+    def _query_items(self, *, operation: str, **request: object) -> Iterator[dict[str, object]]:
+        """Follow the service cursor even when a filter leaves a page empty."""
+        try:
+            while True:
+                page = cast(dict[str, object], self._client.query(**request))
+                for item in cast(list[Mapping[str, object]], page.get("Items", [])):
+                    yield self._deserialize_item(item)
+                cursor = page.get("LastEvaluatedKey")
+                if not cursor:
+                    return
+                if not isinstance(cursor, dict) or cursor == request.get("ExclusiveStartKey"):
+                    raise PersistenceError(operation)
+                request["ExclusiveStartKey"] = cursor
+        except ClientError as error:
+            raise _persistence_error(operation, error) from error
+        except BotoCoreError as error:
+            raise PersistenceError(operation, code=type(error).__name__) from error
 
     def _conditional_put_persona(
         self,
@@ -671,16 +705,19 @@ def _persona_to_item(persona: Persona) -> dict[str, object]:
 
 
 def _persona_from_item(item: Mapping[str, object]) -> Persona:
-    return Persona(
-        persona_id=_required_str(item, "persona_id"),
-        name=_required_str(item, "name"),
-        system_prompt=_required_str(item, "system_prompt"),
-        voice_id=_required_str(item, "voice_id"),
-        version=_required_int(item, "version"),
-        active=_required_bool(item, "active"),
-        created_at=_required_datetime(item, "created_at"),
-        updated_at=_required_datetime(item, "updated_at"),
-    )
+    try:
+        return Persona(
+            persona_id=_required_str(item, "persona_id"),
+            name=_required_str(item, "name"),
+            system_prompt=_required_str(item, "system_prompt"),
+            voice_id=_required_str(item, "voice_id"),
+            version=_required_int(item, "version"),
+            active=_required_bool(item, "active"),
+            created_at=_required_datetime(item, "created_at"),
+            updated_at=_required_datetime(item, "updated_at"),
+        )
+    except ValueError as error:
+        raise PersistenceError("PERSISTED_PERSONA_INVALID") from error
 
 
 def _transcript_from_item(item: Mapping[str, object]) -> TranscriptTurn:

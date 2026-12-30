@@ -151,9 +151,8 @@ class _MarkSessionActive:
     activated_at: str
 
 
-type _PersistenceCommand = (
-    SessionStart | _MarkSessionActive | TranscriptTurn | SessionTerminal | None
-)
+type _PersistenceEvent = SessionStart | _MarkSessionActive | TranscriptTurn
+type _PersistenceCommand = _PersistenceEvent | SessionTerminal
 
 
 def _persistence_operation(command: _PersistenceCommand) -> str:
@@ -169,6 +168,36 @@ def _persistence_operation(command: _PersistenceCommand) -> str:
         "PERSISTENCE_COMMAND_INVALID",
         "Unsupported persistence command",
     )
+
+
+_MARK_ALLOWANCE_SECONDS: Final = 0.25
+
+
+@dataclass(slots=True)
+class _PlaybackClock:
+    """Estimate the end of queued and sent audio, without retaining the media."""
+
+    queued_bytes: int = 0
+    sent_until: float = 0.0
+    expected_until: float = 0.0
+
+    def queued(self, now: float, size: int) -> None:
+        # One byte of 8 kHz mu-law represents one sample.
+        self.queued_bytes += size
+        self.expected_until = max(now, self.expected_until) + size / TWILIO_SAMPLE_RATE
+
+    def sent(self, now: float, size: int) -> None:
+        # Account for sender stalls, without charging twice for the same frame.
+        self.queued_bytes -= size
+        self.sent_until = max(now, self.sent_until) + size / TWILIO_SAMPLE_RATE
+        self.expected_until = self.sent_until + self.queued_bytes / TWILIO_SAMPLE_RATE
+
+    def acknowledged(self, end: float) -> None:
+        # An earlier mark must not erase playback queued behind it.
+        if end == self.sent_until:
+            self.sent_until = 0.0
+            if not self.queued_bytes:
+                self.expected_until = 0.0
 
 
 class _OutboundCommandBuffer:
@@ -260,8 +289,10 @@ class CallSession:
             or persistence_queue_max_events <= 0
         ):
             raise ValueError("queue bounds must be positive")
-        if cleanup_timeout_seconds <= 0 or transcript_retention_days <= 0:
-            raise ValueError("cleanup timeout and transcript retention must be positive")
+        if not math.isfinite(cleanup_timeout_seconds) or cleanup_timeout_seconds <= 0:
+            raise ValueError("cleanup timeout must be finite and positive")
+        if transcript_retention_days <= 0:
+            raise ValueError("transcript retention must be positive")
         if persistence_max_attempts > 5:
             raise ValueError("persistence max attempts must be at most 5")
         if persistence_max_attempts <= 0 or not 0 < persistence_retry_base_delay_seconds <= 1:
@@ -294,7 +325,7 @@ class CallSession:
         self._last_conversation_activity = 0.0
         self._idle_warning_deadline: float | None = None
         self._idle_changed = asyncio.Event()
-        self._idle_playback_marks: set[str] = set()
+        self._playback = _PlaybackClock()
         self._voiced_seconds = 0.0
         self._usage = NovaUsageAccumulator()
         self._state = CallSessionState.STARTING
@@ -342,11 +373,10 @@ class CallSession:
         self._playback_generation = 0
         self._response_sequence = 0
         self._generation_has_audio = False
-        self._pending_mark_names: set[str] = set()
+        self._pending_marks: dict[str, float] = {}
         self._cleared_mark_names: set[str] = set()
         self._cleanup_complete = False
         self._failure_code: str | None = None
-        self._persistence_error_code: str | None = None
         self._cleanup_error_code: str | None = None
         self._failure_event = asyncio.Event()
         self._nova_task: asyncio.Task[None] | None = None
@@ -356,8 +386,11 @@ class CallSession:
         self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=audio_queue_max_frames)
         self._outbound_buffer = _OutboundCommandBuffer(outbound_queue_max_frames)
         self._persistence_task: asyncio.Task[None] | None = None
-        self._persistence_queue: asyncio.Queue[_PersistenceCommand] = asyncio.Queue(
-            maxsize=persistence_queue_max_events
+        self._terminal_write_pending = False
+        self._persistence_queue_max_events = persistence_queue_max_events
+        # Reserve one control slot so a full queue cannot block close behind a dead worker.
+        self._persistence_queue: asyncio.Queue[_PersistenceEvent | None] = asyncio.Queue(
+            maxsize=persistence_queue_max_events + 1
         )
         self._inbound_resampler = Pcm16MonoResampler(
             source_rate_hz=TWILIO_SAMPLE_RATE,
@@ -460,20 +493,27 @@ class CallSession:
             )
             return
         if isinstance(message, TwilioMarkCommand):
+            if message.generation != self._playback_generation:
+                return
+            self._discard_marks_through(asyncio.get_running_loop().time() - _MARK_ALLOWANCE_SECONDS)
             if (
-                message.name not in self._pending_mark_names
-                and len(self._pending_mark_names) >= self._outbound_buffer.maxsize
+                message.name not in self._pending_marks
+                and len(self._pending_marks) >= self._outbound_buffer.maxsize
             ):
                 failure_code = "TWILIO_MARK_QUEUE_OVERFLOW"
                 self._set_failure(failure_code)
                 raise CallSessionError(failure_code, "Twilio mark state exceeded its call bound")
-            self._pending_mark_names.add(message.name)
+            self._pending_marks[message.name] = self._playback.sent_until
             self._logger.info(
                 "twilio_playback_mark_sent",
                 playback_generation=message.generation,
-                pending_marks=len(self._pending_mark_names),
+                pending_marks=len(self._pending_marks),
             )
             return
+        # Interruption may have cleared this generation during the WebSocket send.
+        if message.generation == self._playback_generation:
+            self._playback.sent(asyncio.get_running_loop().time(), message.mulaw_bytes)
+            self._idle_changed.set()
         self._outbound_media_frames += 1
         self._outbound_mulaw_bytes += message.mulaw_bytes
         self._model_outbound_frames_sent += 1
@@ -512,19 +552,22 @@ class CallSession:
             )
             return None
         if isinstance(event, MarkEvent):
-            matched = event.name in self._pending_mark_names
+            self._discard_marks_through(asyncio.get_running_loop().time() - _MARK_ALLOWANCE_SECONDS)
+            end = self._pending_marks.pop(event.name, None)
             cleared = event.name in self._cleared_mark_names
-            self._pending_mark_names.discard(event.name)
             self._cleared_mark_names.discard(event.name)
-            if event.name in self._idle_playback_marks:
-                self._idle_playback_marks.discard(event.name)
+            if end is not None:
+                # A later playback confirmation covers the earlier audio too.
+                self._discard_marks_through(end)
+                self._playback.acknowledged(end)
                 self._record_assistant_activity()
+            outcome = "PLAYED" if end is not None else "UNKNOWN"
             self._logger.info(
                 "twilio_playback_mark_received",
                 sequence_number=event.sequence_number,
-                matched=matched,
-                playback_outcome="CLEARED" if cleared else "PLAYED" if matched else "UNKNOWN",
-                pending_marks=len(self._pending_mark_names),
+                matched=end is not None or cleared,
+                playback_outcome="CLEARED" if cleared else outcome,
+                pending_marks=len(self._pending_marks),
             )
             return None
         if isinstance(event, StopEvent):
@@ -561,7 +604,12 @@ class CallSession:
                 self._idle_task.cancel()
                 await asyncio.gather(self._idle_task, return_exceptions=True)
             if self._audio_writer_task is not None:
+                # Established calls still need the observer to drain usage and final turns.
                 self._audio_writer_task.cancel()
+            elif self._nova_task is not None and not self._nova_task.done():
+                # Startup sends can hold the transport's routing lock. Release it
+                # before asking close() to collect and shut down its providers.
+                await self._cancel_nova_worker(self._nova_task)
             nova_was_active = self._nova.state is NovaSessionState.ACTIVE
             nova_closed_cleanly = False
             nova_close_task = asyncio.create_task(
@@ -594,7 +642,7 @@ class CallSession:
                 else:
                     nova_closed_cleanly = True
             if self._nova_task is not None and not self._nova_task.done():
-                if nova_closed_cleanly and nova_was_active:
+                if self._audio_writer_task is not None and nova_closed_cleanly and nova_was_active:
                     _, pending = await asyncio.wait(
                         {self._nova_task},
                         timeout=self._cleanup_timeout_seconds,
@@ -602,16 +650,7 @@ class CallSession:
                     if pending and self._cleanup_error_code is None:
                         self._cleanup_error_code = "NOVA_WORKER_CLOSE_TIMEOUT"
                 if not self._nova_task.done():
-                    self._nova_task.cancel()
-                    _, pending = await asyncio.wait(
-                        {self._nova_task},
-                        timeout=self._cleanup_timeout_seconds,
-                    )
-                    if pending:
-                        self._logger.error(
-                            "nova_worker_cancel_timed_out",
-                            error_code="NOVA_WORKER_CANCEL_TIMEOUT",
-                        )
+                    await self._cancel_nova_worker(self._nova_task)
             if self._cleanup_error_code is not None or self._failure_code is not None:
                 self._usage.mark_incomplete()
             await self._close_persistence()
@@ -636,6 +675,17 @@ class CallSession:
                 failure_code=self._failure_code,
                 cleanup_error_code=self._cleanup_error_code,
                 **self._usage_metadata(),
+            )
+
+    async def _cancel_nova_worker(self, task: asyncio.Task[None]) -> None:
+        task.cancel()
+        _, pending = await asyncio.wait({task}, timeout=self._cleanup_timeout_seconds)
+        if pending:
+            self._cleanup_error_code = self._cleanup_error_code or "NOVA_WORKER_CANCEL_TIMEOUT"
+            self._call_metrics.component_error(MetricComponent.NOVA)
+            self._logger.error(
+                "nova_worker_cancel_timed_out",
+                error_code="NOVA_WORKER_CANCEL_TIMEOUT",
             )
 
     def _handle_start(self, event: StartEvent) -> None:
@@ -764,6 +814,8 @@ class CallSession:
                 return
             if self._initial_text_prompt is not None:
                 await self._nova.send_text(self._initial_text_prompt)
+                if self._state in _TERMINAL_STATES:
+                    return
                 self._logger.info("nova_initial_greeting_requested")
             await self._nova.start_audio_input()
             if self._state in _TERMINAL_STATES:
@@ -832,6 +884,9 @@ class CallSession:
             if isinstance(event, OutputAudio):
                 try:
                     pcm16_8khz = self._outbound_resampler.convert(event.pcm16le_24khz)
+                    if not pcm16_8khz:
+                        # A sub-three-sample chunk can fall between output samples.
+                        continue
                     payload = encode_twilio_mulaw_payload(pcm16_8khz)
                 except AudioCodecError as error:
                     raise CallSessionError(
@@ -849,6 +904,7 @@ class CallSession:
                     )
                     self._call_metrics.call_start_to_first_audio(elapsed_ms=self._first_audio_ms)
                 self._generation_has_audio = True
+                self._playback.queued(asyncio.get_running_loop().time(), len(pcm16_8khz) // 2)
                 self._record_assistant_activity()
                 self._enqueue_outbound(
                     TwilioMediaCommand(
@@ -902,15 +958,23 @@ class CallSession:
                     "Nova replacement stream could not become active",
                 )
 
+    def _discard_marks_through(self, cutoff: float) -> None:
+        # Missing acknowledgements must not accumulate across a long call.
+        self._pending_marks = {
+            name: end for name, end in self._pending_marks.items() if end > cutoff
+        }
+
     def _handle_interruption(self, event: InterruptionStarted) -> None:
         if event.source_event_id in self._interruption_source_ids:
             return
         self._interruption_source_ids.add(event.source_event_id)
         self._playback_generation += 1
-        cleared_pending_marks = len(self._pending_mark_names)
-        self._cleared_mark_names.update(self._pending_mark_names)
+        cleared_pending_marks = len(self._pending_marks)
+        self._cleared_mark_names = set(self._pending_marks)
+        self._pending_marks.clear()
         self._generation_has_audio = False
-        self._idle_playback_marks.clear()
+        self._playback = _PlaybackClock()
+        self._outbound_resampler.reset()
         self._idle_changed.set()
         self._outbound_buffer.interrupt(
             TwilioClearCommand(
@@ -930,7 +994,7 @@ class CallSession:
             return
         self._generation_has_audio = False
         self._response_sequence += 1
-        self._idle_playback_marks.add(f"response-{self._response_sequence}")
+        self._outbound_resampler.reset()
         self._enqueue_outbound(
             TwilioMarkCommand(
                 stream_sid=self._require_stream_sid(),
@@ -968,46 +1032,46 @@ class CallSession:
             persisted=self._persist_transcripts,
         )
 
-    def _enqueue_persistence(self, command: _PersistenceCommand) -> None:
-        try:
-            self._persistence_queue.put_nowait(command)
-        except asyncio.QueueFull as error:
-            failure_code = "PERSISTENCE_QUEUE_OVERFLOW"
-            self._set_failure(
-                failure_code,
-                reason=CallTerminationReason.PERSISTENCE_ERROR,
-            )
+    def _record_persistence_failure(self, code: str) -> None:
+        if self.closed:
+            # A late failure belongs to cleanup. Keep the original call outcome.
+            self._cleanup_error_code = self._cleanup_error_code or code
+            self._call_metrics.component_error(MetricComponent.PERSISTENCE)
+        else:
+            self._set_failure(code, reason=CallTerminationReason.PERSISTENCE_ERROR)
             self._publish_outbound_end()
+
+    def _enqueue_persistence(self, command: _PersistenceEvent) -> None:
+        if self._persistence_queue.qsize() >= self._persistence_queue_max_events:
+            failure_code = "PERSISTENCE_QUEUE_OVERFLOW"
+            self._record_persistence_failure(failure_code)
             self._logger.error(
                 "call_queue_overflow",
                 error_code=failure_code,
                 queue="persistence_events",
-                queue_max_events=self._persistence_queue.maxsize,
+                queue_max_events=self._persistence_queue_max_events,
             )
             raise CallSessionError(
                 failure_code,
                 "Persistence queue exceeded its per-call bound",
-            ) from error
+            )
+        self._persistence_queue.put_nowait(command)
 
     async def _run_persistence(self) -> None:
         try:
             while True:
                 command = await self._persistence_queue.get()
                 if command is None:
+                    await self._dispatch_persistence(self._build_session_terminal())
                     return
                 await self._dispatch_persistence(command)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self._persistence_error_code = "PERSISTENCE_WRITE_FAILED"
-            self._set_failure(
-                self._persistence_error_code,
-                reason=CallTerminationReason.PERSISTENCE_ERROR,
-            )
-            self._publish_outbound_end()
+            self._record_persistence_failure("PERSISTENCE_WRITE_FAILED")
             self._logger.error(
                 "persistence_write_failed",
-                error_code=self._persistence_error_code,
+                error_code="PERSISTENCE_WRITE_FAILED",
                 error_type=type(error).__name__,
             )
 
@@ -1040,6 +1104,8 @@ class CallSession:
     async def _dispatch_persistence_once(self, command: _PersistenceCommand) -> None:
         if isinstance(command, SessionStart):
             await asyncio.to_thread(self._session_repository.create_session, command)
+            # Never finalize a conflicting session or an unconfirmed create.
+            self._terminal_write_pending = True
             return
         if isinstance(command, _MarkSessionActive):
             await asyncio.to_thread(
@@ -1056,6 +1122,9 @@ class CallSession:
             self._call_metrics.transcript_turn_persisted()
             return
         if isinstance(command, SessionTerminal):
+            # Cancelling to_thread cannot stop an in-flight write. Only the normal
+            # retry policy may repeat this operation after a confirmed rejection.
+            self._terminal_write_pending = False
             await asyncio.to_thread(self._session_repository.finish_session, command)
             return
         raise CallSessionError(
@@ -1070,36 +1139,29 @@ class CallSession:
         if not task.done():
             try:
                 async with asyncio.timeout(self._cleanup_timeout_seconds):
-                    await self._persistence_queue.put(self._build_session_terminal())
                     await self._persistence_queue.put(None)
                     await asyncio.shield(task)
             except TimeoutError:
-                self._cleanup_error_code = "PERSISTENCE_CLOSE_TIMEOUT"
+                self._record_persistence_failure("PERSISTENCE_CLOSE_TIMEOUT")
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-                self._call_metrics.component_error(MetricComponent.PERSISTENCE)
                 self._logger.error(
                     "persistence_close_failed",
-                    error_code=self._cleanup_error_code,
+                    error_code="PERSISTENCE_CLOSE_TIMEOUT",
                 )
         else:
             await asyncio.gather(task, return_exceptions=True)
-            if self._persistence_error_code is not None:
-                await self._attempt_terminal_persistence()
-        if (
-            self._persistence_error_code is not None
-            and self._failure_code != self._persistence_error_code
-            and self._cleanup_error_code is None
-        ):
-            self._cleanup_error_code = self._persistence_error_code
-
-    async def _attempt_terminal_persistence(self) -> None:
-        try:
-            terminal = self._build_session_terminal()
-            async with asyncio.timeout(self._cleanup_timeout_seconds):
-                await asyncio.to_thread(self._session_repository.finish_session, terminal)
-        except Exception:
-            return
+        # Activation or a turn can fail before close or while draining. The worker
+        # has stopped, so make one bounded conditional update with the final cause.
+        if self._terminal_write_pending:
+            try:
+                async with asyncio.timeout(self._cleanup_timeout_seconds):
+                    await self._dispatch_persistence_once(self._build_session_terminal())
+            except Exception as error:
+                self._logger.error(
+                    "persistence_terminal_recovery_failed",
+                    error_type=type(error).__name__,
+                )
 
     def _build_session_terminal(self) -> SessionTerminal:
         if self._ended_at is None or self._outcome is None or self._termination_reason is None:
@@ -1169,12 +1231,11 @@ class CallSession:
                 self._idle_changed.clear()
                 if self._idle_warning_deadline is not None:
                     deadline = self._idle_warning_deadline
-                elif self._generation_has_audio or self._idle_playback_marks:
-                    # Generation can finish long before Twilio playback does.
-                    await self._idle_changed.wait()
-                    continue
                 else:
-                    deadline = self._last_conversation_activity + timeout
+                    # A mark confirms playback early. A lost mark or completion
+                    # still leaves an upper bound from actual audio duration.
+                    playback = self._playback.expected_until + _MARK_ALLOWANCE_SECONDS
+                    deadline = max(self._last_conversation_activity, playback) + timeout
                 remaining = deadline - loop.time()
                 if remaining > 0:
                     try:

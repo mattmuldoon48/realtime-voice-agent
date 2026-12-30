@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
 from structlog.typing import FilteringBoundLogger
 
 from realtime_voice_agent.audio.codecs import encode_twilio_mulaw_payload
+from realtime_voice_agent.nova.continuation import ContinuingNovaSonicTransport
 from realtime_voice_agent.nova.events import (
     CompletionEnded,
     ContinuationFailed,
@@ -29,6 +30,7 @@ from realtime_voice_agent.nova.events import (
     UsageEvent,
     UsageUnavailable,
 )
+from realtime_voice_agent.nova.transport import NovaSonicTransport
 from realtime_voice_agent.observability.models import MetricDatum, MetricName, TelemetryPublisher
 from realtime_voice_agent.persistence.errors import PersistenceError
 from realtime_voice_agent.persistence.models import (
@@ -83,8 +85,8 @@ class FakeNovaTransport:
         send_error: Exception | None = None,
         events_on_close: list[NovaServerEvent] | None = None,
         end_events_on_close: bool = True,
-        close_cancel_delay_seconds: float = 0.0,
-        event_cancel_delay_seconds: float = 0.0,
+        close_cancel_gate: asyncio.Event | None = None,
+        event_cancel_gate: asyncio.Event | None = None,
     ) -> None:
         self._state = NovaSessionState.NEW
         self._start_gate = asyncio.Event()
@@ -95,8 +97,8 @@ class FakeNovaTransport:
         self._close_gate = asyncio.Event()
         self._events_on_close = events_on_close or []
         self._end_events_on_close = end_events_on_close
-        self._close_cancel_delay_seconds = close_cancel_delay_seconds
-        self._event_cancel_delay_seconds = event_cancel_delay_seconds
+        self._close_cancel_gate = close_cancel_gate
+        self._event_cancel_gate = event_cancel_gate
         if not block_close:
             self._close_gate.set()
         self.started = asyncio.Event()
@@ -150,8 +152,8 @@ class FakeNovaTransport:
                     return
                 yield event
         except asyncio.CancelledError:
-            if self._event_cancel_delay_seconds > 0:
-                await asyncio.sleep(self._event_cancel_delay_seconds)
+            if self._event_cancel_gate is not None:
+                await self._event_cancel_gate.wait()
                 return
             raise
         finally:
@@ -166,9 +168,9 @@ class FakeNovaTransport:
         try:
             await self._close_gate.wait()
         except asyncio.CancelledError:
-            if self._close_cancel_delay_seconds <= 0:
+            if self._close_cancel_gate is None:
                 raise
-            await asyncio.sleep(self._close_cancel_delay_seconds)
+            await self._close_cancel_gate.wait()
         finally:
             self._state = NovaSessionState.CLOSED
             self.close_finished.set()
@@ -195,6 +197,7 @@ class FakeSessionRepository:
         self.activations: list[tuple[str, str]] = []
         self.turns: list[TranscriptTurn] = []
         self.terminals: list[SessionTerminal] = []
+        self.finish_calls = 0
         self.session_created = threading.Event()
         self.two_turns_written = threading.Event()
 
@@ -222,6 +225,7 @@ class FakeSessionRepository:
         return True
 
     def finish_session(self, terminal: SessionTerminal) -> bool:
+        self.finish_calls += 1
         if self.terminals:
             return False
         self.terminals.append(terminal)
@@ -346,6 +350,44 @@ async def test_nova_start_failure_is_normalized_and_cleanup_is_idempotent() -> N
     await session.close()
     assert session.snapshot == failed
     assert nova.close_calls == 1
+
+
+@pytest.mark.parametrize("operation", ["start", "send_text", "start_audio_input"])
+async def test_hangup_releases_blocked_startup_before_closing_provider(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nova = FakeNovaTransport()
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def block(*args: object, **kwargs: object) -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(nova, operation, block)
+    transport = ContinuingNovaSonicTransport(factory=lambda: nova, rotation_seconds=420)
+    repository = FakeSessionRepository()
+    session = _session(
+        nova=transport,
+        queue_max_frames=4,
+        repository=repository,
+        initial_text_prompt="Hello",
+        cleanup_timeout_seconds=0.03,
+    )
+    session.handle_event(_start_event())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    session.handle_event(StopEvent(sequence_number=2))
+
+    await asyncio.wait_for(session.close(), timeout=1)
+    await session.close()
+
+    assert cancelled.is_set()
+    assert nova.close_calls == 1
+    assert nova.state is transport.state is NovaSessionState.CLOSED
+    assert session.snapshot.cleanup_error_code is None
+    assert repository.terminals[0].status is PersistedSessionStatus.COMPLETED
 
 
 async def test_nova_mid_call_failure_cancels_sibling_worker() -> None:
@@ -664,22 +706,28 @@ async def test_call_session_cleanup_timeout_is_bounded_and_recorded() -> None:
 
 @pytest.mark.asyncio
 async def test_call_session_does_not_block_on_uncooperative_nova_close() -> None:
+    release = asyncio.Event()
     nova = FakeNovaTransport(
         block_close=True,
-        close_cancel_delay_seconds=0.1,
+        close_cancel_gate=release,
     )
     repository = FakeSessionRepository()
     session = _session(
         nova=nova,
         queue_max_frames=4,
-        cleanup_timeout_seconds=0.01,
+        cleanup_timeout_seconds=0.1,
         repository=repository,
     )
     session.handle_event(_start_event())
     await asyncio.wait_for(nova.started.wait(), timeout=1)
     session.handle_event(StopEvent(sequence_number=2))
 
-    await asyncio.wait_for(session.close(), timeout=0.1)
+    # Hold cancellation until close returns instead of racing a timed sleep.
+    try:
+        await asyncio.wait_for(session.close(), timeout=1)
+        assert not nova.close_finished.is_set()
+    finally:
+        release.set()
 
     assert session.closed is True
     assert session.snapshot.cleanup_error_code == "NOVA_CLOSE_TIMEOUT"
@@ -689,22 +737,28 @@ async def test_call_session_does_not_block_on_uncooperative_nova_close() -> None
 
 @pytest.mark.asyncio
 async def test_call_session_does_not_block_on_uncooperative_nova_worker() -> None:
+    release = asyncio.Event()
     nova = FakeNovaTransport(
         end_events_on_close=False,
-        event_cancel_delay_seconds=0.1,
+        event_cancel_gate=release,
     )
     repository = FakeSessionRepository()
     session = _session(
         nova=nova,
         queue_max_frames=4,
-        cleanup_timeout_seconds=0.01,
+        cleanup_timeout_seconds=0.1,
         repository=repository,
     )
     session.handle_event(_start_event())
     await asyncio.wait_for(nova.started.wait(), timeout=1)
     session.handle_event(StopEvent(sequence_number=2))
 
-    await asyncio.wait_for(session.close(), timeout=0.1)
+    # Hold cancellation until close returns instead of racing a timed sleep.
+    try:
+        await asyncio.wait_for(session.close(), timeout=1)
+        assert not nova.events_cancelled.is_set()
+    finally:
+        release.set()
 
     assert session.closed is True
     assert session.snapshot.cleanup_error_code == "NOVA_WORKER_CLOSE_TIMEOUT"
@@ -809,27 +863,38 @@ async def test_successful_call_emits_expected_metrics_once() -> None:
     assert MetricName.CALLS_FAILED not in names
 
 
-async def test_cleanup_drains_final_transcript_emitted_while_nova_closes() -> None:
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "continuation"])
+@pytest.mark.parametrize("persist_transcripts", [False, True], ids=["counts-only", "with-text"])
+async def test_cleanup_drains_final_transcript_emitted_while_nova_closes(
+    wrapped: bool, persist_transcripts: bool
+) -> None:
     final = FinalTranscript(
         speaker=TranscriptSpeaker.CALLER,
         text="A final phrase before hangup.",
         source_event_id="caller-close-final",
     )
-    nova = FakeNovaTransport(events_on_close=[final])
+    nova = FakeNovaTransport(events_on_close=[final, final, _usage_event()])
+    transport = (
+        ContinuingNovaSonicTransport(factory=lambda: nova, rotation_seconds=420)
+        if wrapped
+        else nova
+    )
     repository = FakeSessionRepository()
     session = _session(
-        nova=nova,
+        nova=transport,
         queue_max_frames=4,
         repository=repository,
+        persist_transcripts=persist_transcripts,
     )
     session.handle_event(_start_event())
-    await asyncio.sleep(0)
+    await asyncio.wait_for(nova.started.wait(), timeout=1)
     session.handle_event(StopEvent(sequence_number=2))
 
     await session.close()
 
-    assert [turn.text for turn in repository.turns] == ["A final phrase before hangup."]
+    assert [turn.text for turn in repository.turns] == ([final.text] if persist_transcripts else [])
     assert repository.terminals[0].caller_turns == 1
+    assert repository.terminals[0].nova_usage_status == "OBSERVED"
 
 
 async def test_persistence_write_failure_terminates_only_that_call() -> None:
@@ -847,6 +912,169 @@ async def test_persistence_write_failure_terminates_only_that_call() -> None:
     assert session.snapshot.failure_code == "PERSISTENCE_WRITE_FAILED"
     assert session.snapshot.termination_reason is CallTerminationReason.PERSISTENCE_ERROR
     await session.close()
+    assert repository.finish_calls == 0  # An unconfirmed create cannot authorize a final write.
+
+
+@pytest.mark.parametrize("when", ["before-stop", "during-drain", "full-queue", "timeout"])
+async def test_activation_failure_finishes_the_created_session_once(
+    when: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    class BlockedActivation(FakeSessionRepository):
+        def mark_session_active(self, session_id: str, activated_at: str) -> None:
+            entered.set()
+            assert release.wait(3)
+            raise PersistenceError("activation failed")
+
+    repository = BlockedActivation()
+    telemetry = FakeTelemetry()
+    nova = FakeNovaTransport(
+        events_on_close=[
+            FinalTranscript(
+                speaker=TranscriptSpeaker.CALLER, text="Final turn", source_event_id=str(index)
+            )
+            for index in range(2 if when == "full-queue" else 0)
+        ]
+    )
+    session = _session(
+        nova=nova,
+        repository=repository,
+        telemetry=telemetry,
+        queue_max_frames=4,
+        persistence_queue_max_events=2,
+        cleanup_timeout_seconds=0.1 if when == "timeout" else 2,
+    )
+    session.handle_event(_start_event())
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        if when == "before-stop":
+            release.set()
+            await _wait_for_failure(session)
+        else:
+            session.handle_event(StopEvent(sequence_number=2))
+            if when != "timeout":
+                # Release the write only after shutdown is queued, including when
+                # the two pending final turns occupy every configured data slot.
+                put = session._persistence_queue.put
+
+                async def release_after_stop(command: object) -> None:
+                    await put(command)
+                    if command is None:
+                        release.set()
+
+                monkeypatch.setattr(session._persistence_queue, "put", release_after_stop)
+        await asyncio.wait_for(asyncio.gather(session.close(), session.close()), timeout=1)
+    finally:
+        release.set()
+
+    assert len(repository.sessions) == repository.finish_calls == 1
+    terminal = repository.terminals[0]
+    assert terminal.session_id == repository.sessions[0].session_id
+    assert terminal.cleanup_error_code == session.snapshot.cleanup_error_code
+    assert sum(metric.name is MetricName.PERSISTENCE_ERRORS for metric in telemetry.metrics) == 1
+    if when == "before-stop":
+        assert terminal.status is PersistedSessionStatus.FAILED
+        assert terminal.failure_code == "PERSISTENCE_WRITE_FAILED"
+        assert terminal.cleanup_error_code is None
+    else:
+        assert terminal.status is PersistedSessionStatus.COMPLETED
+        assert terminal.failure_code is None
+        assert terminal.caller_turns == (2 if when == "full-queue" else 0)
+        assert terminal.cleanup_error_code == (
+            "PERSISTENCE_CLOSE_TIMEOUT" if when == "timeout" else "PERSISTENCE_WRITE_FAILED"
+        )
+
+
+async def test_overflow_during_hangup_finishes_with_cleanup_error_and_drains_accepted_turns() -> (
+    None
+):
+    activated = threading.Event()
+
+    class ActiveStore(FakeSessionRepository):
+        def mark_session_active(self, session_id: str, activated_at: str) -> None:
+            super().mark_session_active(session_id, activated_at)
+            activated.set()
+
+    # The fake emits all three events in one batch. The third cannot fit.
+    repository = ActiveStore()
+    nova = FakeNovaTransport(
+        events_on_close=[
+            FinalTranscript(
+                speaker=TranscriptSpeaker.AGENT, text="Reply", source_event_id=str(index)
+            )
+            for index in range(3)
+        ]
+    )
+    session = _session(
+        nova=nova, queue_max_frames=4, persistence_queue_max_events=2, repository=repository
+    )
+    session.handle_event(_start_event())
+    assert await asyncio.to_thread(activated.wait, 1)
+    session.handle_event(StopEvent(sequence_number=2))
+    await asyncio.wait_for(session.close(), timeout=1)
+
+    assert [turn.turn_number for turn in repository.turns] == [1, 2]
+    terminal = repository.terminals[0]
+    assert terminal.status is PersistedSessionStatus.COMPLETED
+    assert terminal.agent_turns == 2
+    assert terminal.cleanup_error_code == "PERSISTENCE_QUEUE_OVERFLOW"
+
+
+async def test_terminal_timeout_does_not_repeat_an_in_flight_write() -> None:
+    release, finished = threading.Event(), threading.Event()
+
+    class BlockedFinish(FakeSessionRepository):
+        def finish_session(self, terminal: SessionTerminal) -> bool:
+            assert release.wait(3)
+            result = super().finish_session(terminal)
+            finished.set()
+            return result
+
+    repository = BlockedFinish()
+    session = _session(
+        nova=FakeNovaTransport(),
+        queue_max_frames=4,
+        repository=repository,
+        cleanup_timeout_seconds=0.1,
+    )
+    session.handle_event(_start_event())
+    assert await asyncio.to_thread(repository.session_created.wait, 1)
+    session.handle_event(StopEvent(sequence_number=2))
+    try:
+        await asyncio.wait_for(session.close(), timeout=1)
+        assert session.snapshot.cleanup_error_code == "PERSISTENCE_CLOSE_TIMEOUT"
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 1)
+    await session.close()
+    assert repository.finish_calls == 1
+    assert repository.terminals[0].status is PersistedSessionStatus.COMPLETED
+
+
+async def test_failed_turn_gets_one_conditional_recovery_without_replacing_first_error() -> None:
+    class FailingStore(FakeSessionRepository):
+        def append_transcript_turn(self, turn: TranscriptTurn) -> bool:
+            raise PersistenceError("turn failed")
+
+        def finish_session(self, terminal: SessionTerminal) -> bool:
+            self.finish_calls += 1
+            raise PersistenceError("private recovery details", retryable=True)
+
+    nova = FakeNovaTransport()
+    repository = FailingStore()
+    session = _session(nova=nova, queue_max_frames=4, repository=repository)
+    session.handle_event(_start_event())
+    await nova.output_events.put(
+        FinalTranscript(speaker=TranscriptSpeaker.AGENT, text="Hello", source_event_id="1")
+    )
+    await _wait_for_failure(session)
+    with capture_logs() as events:
+        await session.close()
+    assert repository.finish_calls == 1
+    assert session.failure_code == "PERSISTENCE_WRITE_FAILED"
+    assert any(entry["event"] == "persistence_terminal_recovery_failed" for entry in events)
+    assert "private recovery details" not in str(events)
 
 
 async def test_persistence_queue_overflow_fails_instead_of_dropping_turns() -> None:
@@ -964,10 +1192,11 @@ async def test_nonretryable_persistence_failure_is_not_retried() -> None:
 
 def _session(
     *,
-    nova: FakeNovaTransport,
+    nova: NovaSonicTransport,
     queue_max_frames: int,
     outbound_queue_max_frames: int = 4,
     persistence_queue_max_events: int = 100,
+    persist_transcripts: bool = True,
     repository: FakeSessionRepository | None = None,
     telemetry: TelemetryPublisher | None = None,
     clock: Callable[[], datetime] = _now,
@@ -991,6 +1220,7 @@ def _session(
         session_repository=repository or FakeSessionRepository(),
         persistence_queue_max_events=persistence_queue_max_events,
         transcript_retention_days=7,
+        persist_transcripts=persist_transcripts,
         initial_text_prompt=initial_text_prompt,
         idle_timeout_seconds=idle_timeout_seconds,
         idle_warning_seconds=idle_warning_seconds,
@@ -1310,3 +1540,104 @@ async def test_usage_summary_is_aggregated_once_without_provider_identifiers() -
     assert summaries[0]["nova_input_speech_tokens"] == 10
     assert summaries[0]["nova_usage_status"] == "OBSERVED"
     assert all("private-provider-" not in str(entry) for entry in logs)
+
+
+@pytest.mark.parametrize("completion", [True, False], ids=["lost-mark", "lost-completion"])
+async def test_missing_playback_signal_still_allows_one_idle_warning(completion: bool) -> None:
+    nova = FakeNovaTransport()
+    session = _session(
+        nova=nova, queue_max_frames=4, idle_timeout_seconds=0.03, idle_warning_seconds=0.03
+    )
+    session.handle_event(_start_event())
+    try:
+        await nova.output_events.put(OutputAudio(pcm16le_24khz=b"\x01\x00" * 480))
+        if completion:
+            await nova.output_events.put(CompletionEnded())
+        media = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(media, TwilioMediaCommand)
+        session.record_outbound_sent(media)
+        if completion:
+            mark = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+            assert isinstance(mark, TwilioMarkCommand)
+            session.record_outbound_sent(mark)
+        # Twilio neither acknowledges the mark nor reports further activity.
+        assert await asyncio.wait_for(session.next_outbound_message(), timeout=1) is None
+        assert len(nova.sent_text) == 1
+        assert session.snapshot.termination_reason is CallTerminationReason.IDLE_TIMEOUT
+    finally:
+        await session.close()
+
+
+async def test_earlier_mark_cannot_shorten_a_longer_following_response() -> None:
+    nova = FakeNovaTransport()
+    session = _session(
+        nova=nova, queue_max_frames=4, idle_timeout_seconds=0.03, idle_warning_seconds=0.03
+    )
+    session.handle_event(_start_event())
+    try:
+        marks = []
+        for samples in (480, 12_000):
+            await nova.output_events.put(OutputAudio(pcm16le_24khz=b"\x01\x00" * samples))
+            await nova.output_events.put(CompletionEnded())
+            media = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+            assert isinstance(media, TwilioMediaCommand)
+            session.record_outbound_sent(media)
+            mark = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+            assert isinstance(mark, TwilioMarkCommand)
+            session.record_outbound_sent(mark)
+            marks.append(mark)
+        session.handle_event(MarkEvent(sequence_number=2, name=marks[0].name))
+        await asyncio.sleep(0.35)  # Longer than the mark allowance, shorter than playback.
+        assert not nova.sent_text
+        session.handle_event(MarkEvent(sequence_number=3, name=marks[1].name))
+        await asyncio.wait_for(nova.text_sent.wait(), timeout=0.2)
+        assert len(nova.sent_text) == 1
+    finally:
+        await session.close()
+
+
+async def test_barge_in_drops_filter_history_and_stale_in_flight_playback() -> None:
+    nova = FakeNovaTransport()
+    session = _session(
+        nova=nova, queue_max_frames=4, idle_timeout_seconds=0.06, idle_warning_seconds=0.03
+    )
+    session.handle_event(_start_event())
+    try:
+        await nova.output_events.put(OutputAudio(pcm16le_24khz=b"\xff\x7f" * 12_000))
+        stale = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(stale, TwilioMediaCommand)
+        await nova.output_events.put(InterruptionStarted(source_event_id="clear"))
+        clear = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(clear, TwilioClearCommand)
+        # The old frame's WebSocket write completes after clear was enqueued.
+        session.record_outbound_sent(stale)
+        session.record_outbound_sent(clear)
+        await nova.output_events.put(OutputAudio(pcm16le_24khz=bytes(960)))
+        await nova.output_events.put(CompletionEnded())
+        media = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(media, TwilioMediaCommand)
+        assert base64.b64decode(media.payload, validate=True) == b"\xff" * 160
+        session.record_outbound_sent(media)
+        mark = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(mark, TwilioMarkCommand)
+        session.record_outbound_sent(mark)
+        await asyncio.wait_for(nova.text_sent.wait(), timeout=0.6)
+    finally:
+        await session.close()
+
+
+async def test_subsample_nova_chunks_do_not_send_empty_twilio_frames() -> None:
+    nova = FakeNovaTransport()
+    session = _session(nova=nova, queue_max_frames=4)
+    session.handle_event(_start_event())
+    try:
+        for _ in range(3):
+            await nova.output_events.put(OutputAudio(pcm16le_24khz=b"\x01\x00"))
+        await nova.output_events.put(CompletionEnded())
+        media = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(media, TwilioMediaCommand)
+        assert media.mulaw_bytes == 1
+        mark = await asyncio.wait_for(session.next_outbound_message(), timeout=1)
+        assert isinstance(mark, TwilioMarkCommand)
+    finally:
+        await session.close()

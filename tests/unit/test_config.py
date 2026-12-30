@@ -98,6 +98,33 @@ def test_persistence_retry_attempts_are_bounded() -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
+        ("persistence_queue_max_events", "1"),
+        ("persistence_retry_base_delay_seconds", "1.01"),
+        ("persistence_retry_base_delay_seconds", "0"),
+        ("persistence_cleanup_timeout_seconds", "inf"),
+    ],
+)
+def test_unusable_persistence_settings_are_rejected_at_startup(field: str, value: str) -> None:
+    with pytest.raises(ValidationError, match=field):
+        AppSettings(_env_file=None, aws_region="us-west-2", **{field: value})
+
+
+def test_minimum_persistence_queue_and_maximum_delay_are_accepted() -> None:
+    settings = AppSettings(
+        _env_file=None,
+        aws_region="us-west-2",
+        persistence_queue_max_events="2",
+        persistence_retry_base_delay_seconds="1.0",
+    )
+    config = settings.to_persistence_runtime_config()
+
+    assert config.queue_max_events == 2
+    assert config.retry_base_delay_seconds == 1.0
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
         ("nova_model_id", "amazon.nova-sonic-v1:0"),
         ("nova_input_sample_rate", 8_000),
         ("nova_output_sample_rate", 16_000),
@@ -389,3 +416,11 @@ def test_demo_runtime_rejects_unbounded_limits(
 ) -> None:
     with pytest.raises(ValidationError):
         AppSettings(_env_file=None, **{field: value})
+
+
+@pytest.mark.parametrize(
+    "field", ["readiness_timeout_seconds", "telemetry_cleanup_timeout_seconds"]
+)
+def test_probe_and_shutdown_deadlines_must_be_finite(field: str) -> None:
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, **{field: "inf"})

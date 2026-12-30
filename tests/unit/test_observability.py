@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import cast
 
 import pytest
@@ -123,6 +124,10 @@ def test_structured_logging_emits_same_sanitized_json_locally_and_to_sink(
         session_id="session-1",
         outcome="SUCCEEDED",
         auth_token="not-a-real-secret",
+        nova_input_speech_tokens=0,
+        nova_input_text_tokens=33,
+        nova_output_speech_tokens=45,
+        nova_output_text_tokens=12,
     )
 
     expected_redaction = "[REDACTED]"
@@ -134,6 +139,10 @@ def test_structured_logging_emits_same_sanitized_json_locally_and_to_sink(
     assert document["session_id"] == "session-1"
     assert document["outcome"] == "SUCCEEDED"
     assert document["auth_token"] == expected_redaction
+    assert document["nova_input_speech_tokens"] == 0
+    assert document["nova_input_text_tokens"] == 33
+    assert document["nova_output_speech_tokens"] == 45
+    assert document["nova_output_text_tokens"] == 12
     assert publisher.logs == [document]
 
 
@@ -157,6 +166,38 @@ def test_sensitive_fields_are_recursively_redacted_without_hiding_counts() -> No
     assert event["nested"] == {"credential": "[REDACTED]"}
     assert event["pcm16_bytes"] == 320
     assert event["outbound_payload_base64_bytes"] == 216
+
+
+@pytest.mark.parametrize(
+    "value", ["23", -1, 2**63, True, 1.0, None, {"private": "value"}, ["private"]]
+)
+def test_invalid_nova_token_counters_stay_redacted(value: object) -> None:
+    key = "nova_input_text_tokens"
+    assert sanitize_event({key: value})[key] == "[REDACTED]"
+
+
+def test_usage_exception_is_limited_to_exact_top_level_counters() -> None:
+    private_value = "private test value"
+    counters = {"nova_input_text_tokens": 7}
+    event = {
+        **counters,
+        "NOVA_INPUT_TEXT_TOKENS": 7,
+        "nova_input_text_tokens_backup": 7,
+        "auth_token_bytes": private_value,
+        "credential_events": private_value,
+        "secret_frames": private_value,
+        "payload": counters,
+        "nested": [[{**counters, "auth_token": private_value}]],
+    }
+    result = sanitize_event(event)
+    assert result["nova_input_text_tokens"] == 7
+    assert result["nested"] == [
+        [{"nova_input_text_tokens": "[REDACTED]", "auth_token": "[REDACTED]"}]
+    ]
+    for name in event.keys() - {"nova_input_text_tokens", "nested"}:
+        assert result[name] == "[REDACTED]"
+    assert private_value not in json.dumps(result)
+    assert event["auth_token_bytes"] == private_value
 
 
 def test_metric_dimensions_reject_high_cardinality_identifiers() -> None:
@@ -319,16 +360,20 @@ class FakeBootstrapLogs:
 class FakeBootstrapMetrics:
     def __init__(self) -> None:
         self.alarm_requests: list[dict[str, object]] = []
+        self.alarms: dict[str, dict[str, object]] = {}
         self.dashboard_requests: list[dict[str, object]] = []
         self.dashboard_body: str | None = None
 
     def put_metric_alarm(self, **kwargs: object) -> Mapping[str, object]:
         self.alarm_requests.append(kwargs)
+        self.alarms[str(kwargs["AlarmName"])] = deepcopy(kwargs)
         return {}
 
     def describe_alarms(self, **kwargs: object) -> Mapping[str, object]:
         names = cast(list[str], kwargs["AlarmNames"])
-        return {"MetricAlarms": [{"AlarmName": name} for name in names]}
+        return {
+            "MetricAlarms": [deepcopy(self.alarms[name]) for name in names if name in self.alarms]
+        }
 
     def put_dashboard(self, **kwargs: object) -> Mapping[str, object]:
         self.dashboard_requests.append(kwargs)
@@ -363,7 +408,8 @@ def test_observability_bootstrap_is_safe_to_rerun_with_identical_configuration()
     assert len(logs.groups) == 1
     assert len(logs.streams) == 1
     assert len(logs.retention_requests) == 2
-    assert metrics.alarm_requests[:2] == metrics.alarm_requests[2:]
+    assert len(metrics.alarm_requests) == 2  # Zero writes on the second run.
+    assert all(alarm["ActionsEnabled"] is False for alarm in metrics.alarm_requests)
     assert metrics.alarm_requests[0]["Threshold"] == 1.0
     assert metrics.alarm_requests[1]["Threshold"] == 3_000.0
     assert metrics.alarm_requests[1]["AlarmName"].endswith("-call-start-to-first-audio")
@@ -387,3 +433,149 @@ def test_observability_bootstrap_is_safe_to_rerun_with_identical_configuration()
     assert "session_id" not in dashboard_json
     assert "call_sid" not in dashboard_json
     assert "transcript" not in dashboard_json.lower()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_alarm_bootstrap_keeps_operator_settings_when_one_alarm_is_missing(
+    enabled: bool,
+) -> None:
+    logs = FakeBootstrapLogs()
+    metrics = FakeBootstrapMetrics()
+    result = bootstrap_observability(config=_config(), logs_client=logs, metrics_client=metrics)
+    del metrics.alarms[result.first_audio_alarm]
+    tuned = metrics.alarms[result.failure_alarm]
+    tuned.update(
+        AlarmDescription="Operator policy",
+        ActionsEnabled=enabled,
+        AlarmActions=["arn:aws:sns:us-east-1:000000000000:demo-alerts"],
+        OKActions=["arn:aws:sns:us-east-1:000000000000:demo-recovered"],
+        InsufficientDataActions=["arn:aws:sns:us-east-1:000000000000:demo-no-data"],
+        Period=60,
+        Threshold=12.0,
+        EvaluationPeriods=5,
+        DatapointsToAlarm=3,
+        TreatMissingData="missing",
+    )
+    cast(list[object], tuned["Dimensions"]).reverse()
+    snapshot = deepcopy(tuned)
+    metrics.alarm_requests.clear()
+
+    bootstrap_observability(config=_config(), logs_client=logs, metrics_client=metrics)
+
+    assert metrics.alarms[result.failure_alarm] == snapshot
+    assert [a["AlarmName"] for a in metrics.alarm_requests] == [result.first_audio_alarm]
+    assert metrics.alarms[result.first_audio_alarm]["ActionsEnabled"] is False
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"MetricName": "Other"},
+        {"Namespace": "another-service"},
+        {"Dimensions": []},
+        {"ActionsEnabled": None},
+        {"AlarmActions": "malformed"},
+        {"Threshold": float("nan")},
+        {"EvaluationPeriods": -1},
+        {"Metrics": [{"Id": "other"}]},
+    ],
+)
+def test_conflicting_alarm_blocks_all_changes(change: dict[str, object]) -> None:
+    metrics = FakeBootstrapMetrics()
+    result = bootstrap_observability(
+        config=_config(), logs_client=FakeBootstrapLogs(), metrics_client=metrics
+    )
+    del metrics.alarms[result.failure_alarm]
+    metrics.alarms[result.first_audio_alarm].update(change)
+    metrics.alarm_requests.clear()
+    metrics.dashboard_requests.clear()
+    logs = FakeBootstrapLogs()
+
+    with pytest.raises(RuntimeError, match="CloudWatch"):
+        bootstrap_observability(config=_config(), logs_client=logs, metrics_client=metrics)
+    assert not metrics.alarm_requests and not metrics.dashboard_requests
+    assert not logs.retention_requests
+
+
+@pytest.mark.parametrize("incomplete", [{}, {"MetricAlarms": [], "NextToken": "more"}])
+def test_incomplete_alarm_inspection_cannot_replace_existing_alarms(
+    incomplete: Mapping[str, object],
+) -> None:
+    class Incomplete(FakeBootstrapMetrics):
+        def describe_alarms(self, **kwargs: object) -> Mapping[str, object]:
+            return incomplete
+
+    metrics = Incomplete()
+    with pytest.raises(RuntimeError, match="inspection"):
+        bootstrap_observability(
+            config=_config(), logs_client=FakeBootstrapLogs(), metrics_client=metrics
+        )
+    assert not metrics.alarm_requests
+
+
+def test_alarm_readback_accepts_explicit_cloudwatch_defaults() -> None:
+    class ExplicitDefaults(FakeBootstrapMetrics):
+        def put_metric_alarm(self, **kwargs: object) -> Mapping[str, object]:
+            result = super().put_metric_alarm(**kwargs)
+            self.alarms[str(kwargs["AlarmName"])].update(
+                EvaluationWindow={"SlidingWindow": {}},
+                EvaluateLowSampleCountPercentile="evaluate",
+            )
+            return result
+
+    metrics = ExplicitDefaults()
+    result = bootstrap_observability(
+        config=_config(), logs_client=FakeBootstrapLogs(), metrics_client=metrics
+    )
+    assert result.inspected_alarm_count == 2
+    assert len(metrics.dashboard_requests) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"ActionsEnabled": True},
+        {"Threshold": 99},
+        {"EvaluationWindow": {"WallClockWindow": {"Timezone": "UTC"}}},
+        {"EvaluateLowSampleCountPercentile": "ignore"},
+        None,
+    ],
+)
+def test_mismatched_alarm_readback_is_reported(change: dict[str, object] | None) -> None:
+    class Faulty(FakeBootstrapMetrics):
+        def put_metric_alarm(self, **kwargs: object) -> Mapping[str, object]:
+            if change is not None:
+                super().put_metric_alarm(**(kwargs | change))
+            return {}
+
+    metrics = Faulty()
+    with pytest.raises(RuntimeError, match="verification failed"):
+        bootstrap_observability(
+            config=_config(), logs_client=FakeBootstrapLogs(), metrics_client=metrics
+        )
+    assert not metrics.dashboard_requests
+
+
+def test_alarm_readback_ignores_live_state_but_detects_lost_operator_actions() -> None:
+    class MutableMetrics(FakeBootstrapMetrics):
+        reads = 0
+
+        def describe_alarms(self, **kwargs: object) -> Mapping[str, object]:
+            self.reads += 1
+            for row in self.alarms.values():
+                row["StateValue"] = "OK" if self.reads % 2 else "ALARM"
+                if self.reads == 6:
+                    row["AlarmActions"] = []
+            return super().describe_alarms(**kwargs)
+
+    logs = FakeBootstrapLogs()
+    metrics = MutableMetrics()
+    bootstrap_observability(config=_config(), logs_client=logs, metrics_client=metrics)
+    for alarm in metrics.alarms.values():
+        alarm["ActionsEnabled"] = True
+        alarm["AlarmActions"] = ["arn:aws:sns:us-east-1:000000000000:operator-alerts"]
+    bootstrap_observability(config=_config(), logs_client=logs, metrics_client=metrics)
+    with pytest.raises(RuntimeError, match="verification failed") as raised:
+        bootstrap_observability(config=_config(), logs_client=logs, metrics_client=metrics)
+    assert "operator-alerts" not in str(raised.value)
+    assert len(metrics.alarm_requests) == 2

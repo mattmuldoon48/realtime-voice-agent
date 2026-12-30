@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, cast
@@ -11,7 +11,11 @@ from typing import Any, Protocol, cast
 import boto3  # type: ignore[import-untyped]
 from botocore.config import Config as BotoClientConfig  # type: ignore[import-untyped]
 
-from realtime_voice_agent.config import PersistenceRuntimeConfig, ReadinessRuntimeConfig
+from realtime_voice_agent.config import (
+    PersistenceRuntimeConfig,
+    ReadinessRuntimeConfig,
+)
+from realtime_voice_agent.demo import MenuOptions
 from realtime_voice_agent.persistence.dynamodb import DynamoPersistenceStore
 from realtime_voice_agent.persistence.errors import PersistenceNotFoundError
 from realtime_voice_agent.persistence.ports import PersonaRepository
@@ -35,6 +39,8 @@ class ReadinessErrorCode(StrEnum):
     TTL_CONFIGURATION_INVALID = "TTL_CONFIGURATION_INVALID"
     ACTIVE_PERSONA_MISSING = "ACTIVE_PERSONA_MISSING"
     ACTIVE_PERSONA_UNAVAILABLE = "ACTIVE_PERSONA_UNAVAILABLE"
+    DEMO_MENU_UNAVAILABLE = "DEMO_MENU_UNAVAILABLE"
+    DEMO_LEDGER_UNAVAILABLE = "DEMO_LEDGER_UNAVAILABLE"
     READINESS_TIMEOUT = "READINESS_TIMEOUT"
     READINESS_CHECK_FAILED = "READINESS_CHECK_FAILED"
 
@@ -72,6 +78,34 @@ class ReadinessChecker(Protocol):
     """Shared asynchronous readiness boundary used by HTTP and CLI entrypoints."""
 
     async def check(self) -> ReadinessResult: ...
+
+
+async def check_release(
+    *,
+    timeout_seconds: float,
+    get_checker: Callable[[], Awaitable[ReadinessChecker]],
+    load_menu: Callable[[], Awaitable[MenuOptions]] | None,
+    check_ledger: Callable[[], Awaitable[None]] | None,
+) -> ReadinessResult:
+    """Give client construction, base checks and demo probes one shared deadline."""
+    failure = ReadinessErrorCode.READINESS_CHECK_FAILED
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            checker = await get_checker()
+            result = await checker.check()
+            if not result.is_ready:
+                return result
+            if load_menu is not None:
+                failure = ReadinessErrorCode.DEMO_MENU_UNAVAILABLE
+                await load_menu()
+            if check_ledger is not None:
+                failure = ReadinessErrorCode.DEMO_LEDGER_UNAVAILABLE
+                await check_ledger()
+            return result
+    except TimeoutError:
+        return ReadinessResult.unavailable(ReadinessErrorCode.READINESS_TIMEOUT)
+    except Exception:
+        return ReadinessResult.unavailable(failure)
 
 
 class AwsIdentityClient(Protocol):
@@ -239,6 +273,24 @@ class _StaticReadinessService:
         return self._result
 
 
+def _probe_client_config(config: ReadinessRuntimeConfig) -> BotoClientConfig:
+    operation_timeout = min(config.timeout_seconds, 2.0)
+    return BotoClientConfig(
+        connect_timeout=operation_timeout,
+        read_timeout=operation_timeout,
+        retries={"total_max_attempts": 1, "mode": "standard"},
+    )
+
+
+def create_menu_probe_store(
+    config: ReadinessRuntimeConfig, persistence: PersistenceRuntimeConfig
+) -> PersonaRepository:
+    """Keep readiness reads on short, single-attempt clients, including CLI shutdown."""
+    session = boto3.Session(profile_name=config.profile, region_name=config.region)
+    client = session.client("dynamodb", config=_probe_client_config(config))
+    return DynamoPersistenceStore(persistence, client=client)
+
+
 def create_readiness_service(
     config: ReadinessRuntimeConfig,
     persistence_config: PersistenceRuntimeConfig,
@@ -246,12 +298,7 @@ def create_readiness_service(
     """Create bounded standard-chain clients and the shared readiness service."""
     try:
         session = boto3.Session(profile_name=config.profile, region_name=config.region)
-        operation_timeout = min(config.timeout_seconds, 2.0)
-        client_config = BotoClientConfig(
-            connect_timeout=operation_timeout,
-            read_timeout=operation_timeout,
-            retries={"total_max_attempts": 1, "mode": "standard"},
-        )
+        client_config = _probe_client_config(config)
         identity_client = cast(
             AwsIdentityClient,
             cast(Any, session.client("sts", config=client_config)),

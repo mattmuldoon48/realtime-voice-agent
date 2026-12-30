@@ -116,7 +116,9 @@ class Host:
         return SimpleNamespace(stdout=output)
 
     def install(self, *, replace: bool = True) -> None:
-        release.install(self.root, HOST, b"launcher", b"unit", replace, installer.PHASE_SECONDS)
+        release.install(
+            self.root, HOST, b"launcher", b"unit", replace, installer.PHASE_SECONDS, NEW
+        )
 
 
 @pytest.fixture
@@ -249,6 +251,33 @@ def test_replacement_requires_explicit_consent_and_complete_previous_files(host:
     assert not host.restarts and not host.pending.exists()
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_wrong_staged_image_stops_before_writes(host: Host, replace: bool) -> None:
+    if replace:
+        host.seed()
+    (host.state / "verified-image").write_text(OLD + "\n")
+    with pytest.raises(RuntimeError, match="Staged image differs"):
+        host.install(replace=replace)
+    assert not host.restarts and not host.checked and not host.pending.exists()
+    if replace:
+        assert host.snapshot() == host.original
+    else:
+        assert not any(path.exists() for path in host.original)
+
+
+@pytest.mark.parametrize("args", [[], ["--image", "latest"], ["--image", NEW + "\n"]])
+def test_missing_or_invalid_image_stops_before_aws(
+    monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    lookup = Mock(side_effect=AssertionError("Unexpected AWS lookup"))
+    monkeypatch.setattr(installer, "output", lookup)
+    monkeypatch.setattr(sys, "argv", ["install.py", "--replace", *args])
+    with pytest.raises(SystemExit) as error:
+        installer.main()
+    assert error.value.code == 2
+    lookup.assert_not_called()
+
+
 def test_success_keeps_new_release(host: Host) -> None:
     host.seed()
     host.install()
@@ -268,7 +297,7 @@ def test_ssm_payload_and_cli_report_recovered_update_as_failed(
         "Status": "Failed",
         "StandardOutputContent": "VOICE_ROLLBACK_READY\n",
     }
-    monkeypatch.setattr(sys, "argv", ["install.py", "--replace"])
+    monkeypatch.setattr(sys, "argv", ["install.py", "--replace", "--image", NEW])
     monkeypatch.setattr(installer, "output", Mock(side_effect=["test-instance", HOST]))
     monkeypatch.setattr(installer, "boto3", SimpleNamespace(client=Mock(return_value=ssm)))
     monkeypatch.setattr(installer, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock()))
@@ -287,6 +316,7 @@ def test_ssm_payload_and_cli_report_recovered_update_as_failed(
         (EC2 / "voice.service").read_bytes(),
         True,
         installer.PHASE_SECONDS,
+        NEW,
     ]
 
 
@@ -311,9 +341,12 @@ def test_mid_write_failure_recovers_old_release(
     assert not host.pending.exists()
 
 
+@pytest.mark.parametrize("pins", [0, 1, 2])
 def test_upload_checks_demo_dependencies_before_staging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pins: int,
 ) -> None:
     monkeypatch.setitem(sys.modules, "install", installer)
     upload = module("upload")
@@ -321,12 +354,23 @@ def test_upload_checks_demo_dependencies_before_staging(
     archive.write_bytes(b"fake")
     client = Mock()
     client.send_command.return_value = {"Command": {"CommandId": "fake-command"}}
-    client.get_command_invocation.return_value = {"Status": "Success"}
+    client.get_command_invocation.return_value = {
+        "Status": "Success",
+        "StandardOutputContent": "Ready\n" + f"VOICE_STAGED_IMAGE={NEW}\n" * pins,
+    }
     monkeypatch.setattr(sys, "argv", ["upload.py", str(archive)])
     monkeypatch.setattr(upload, "output", Mock(side_effect=["test-bucket", "test-instance"]))
     monkeypatch.setattr(upload, "boto3", SimpleNamespace(client=Mock(return_value=client)))
     monkeypatch.setattr(upload, "time", SimpleNamespace(sleep=Mock()))
+    if pins != 1:
+        with pytest.raises(RuntimeError, match="Do not install"):
+            upload.main()
+        assert "Staged image ID" not in capsys.readouterr().out
+        return
     upload.main()
+    assert f"Staged image ID: {NEW}" in capsys.readouterr().out
     [script] = client.send_command.call_args.kwargs["Parameters"]["commands"]
     assert "-e APP_ENV=demo" in script and "-e DEMO_MODE_ENABLED=true" in script
+    assert script.index("flock -n 9") < script.index("docker load") < script.index(" preflight")
     assert script.index("set -eu") < script.index(" preflight") < script.index("verified-image")
+    assert script.rindex("verified-image") < script.index("VOICE_STAGED_IMAGE=")

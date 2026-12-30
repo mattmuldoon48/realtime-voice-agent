@@ -88,7 +88,13 @@ def start(deadline: float, image: str) -> None:
 
 
 def install(
-    root: Path, host: str, launcher: bytes, unit: bytes, replace: bool, phase_seconds: int
+    root: Path,
+    host: str,
+    launcher: bytes,
+    unit: bytes,
+    replace: bool,
+    phase_seconds: int,
+    expected_image: str,
 ) -> None:
     state = root / "var/lib/voice"
     app = root / "opt/voice"
@@ -101,6 +107,8 @@ def install(
     keep_backup = False
     try:
         image = (state / "verified-image").read_text().strip()
+        if image != expected_image:
+            raise RuntimeError("Staged image differs from the requested preflight image")
         files = {
             app / "serve.py": launcher,
             env: f"VOICE_DOMAIN={host}\nVOICE_IMAGE={image}\n".encode(),

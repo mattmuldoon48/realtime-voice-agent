@@ -32,23 +32,53 @@ The [measurement definitions](../../README.md) distinguish simulated checks from
 
 A full test also needs persona selection, a WebSocket connection and audible model output. Use a short inbound call with synthetic questions. In Systems Manager Run Command, inspect the instance from the VoiceDemoHost stack with `systemctl status voice`, `docker stats --no-stream voice-demo` or `journalctl -u voice --since '15 min ago'`. Avoid exporting logs or credentials.
 
-## Ship an update to the same host
+## Prepare the ARM64 worker without AWS
 
-Inspect the working tree first. The Docker context includes uncommitted files under src. Use a Linux ARM64 Docker builder. Confirm the selected Docker context, the target AWS account and the absence of live calls before replacing the worker.
+Build on a development machine or a GitHub runner. Keep the running demo out of the build process. No AWS session, Twilio credentials or local `.env` file is needed. Docker needs network access to fetch the pinned base images, packages and locked dependencies. The smoke test runs on loopback with external networking disabled.
+
+**From a Git checkout** use a clean, reviewed commit. Check the active Docker context first. Use Bash, Git, `shasum` and a Docker engine that can run Linux ARM64 containers and supports [saving one platform](https://docs.docker.com/reference/cli/docker/image/save/#platform). An Apple silicon Mac with current Docker Desktop works as an ARM64 builder.
 
 ```bash
+uv lock --check
 uv run --frozen pytest -q
-docker build --platform linux/arm64 -t realtime-voice-agent:ec2 .
-archive=$(mktemp)
-docker save realtime-voice-agent:ec2 | gzip > "$archive"
-uv run --frozen python ops/ec2/upload.py "$archive"
+docker context show
+bash ops/ec2/build.sh
 ```
 
-The upload runs the image preflight with `APP_ENV=demo` and `DEMO_MODE_ENABLED=true`. It checks the four menu entries and performs a read-only check of the admission ledger before staging the new image ID. A failed preflight leaves any earlier staging ID in place. Confirm that this upload succeeded before replacing the worker.
+**From a portable source kit** with a prebuilt `dist/ec2-source` folder, run the following from the extracted project root. This builds the frozen snapshot, ignoring subsequent source edits. To generate a new snapshot, run `bash ops/ec2/build.sh --prepare` from the reviewed Git checkout and keep the matching release scripts with it. Preparation needs neither Docker nor AWS.
 
 ```bash
-uv run --frozen python ops/ec2/install.py --replace
-rm -f "$archive"
+bash ops/ec2/build.sh --from-export
+```
+
+**From GitHub Actions** once the workflow is on the default branch, select **Actions → Build EC2 worker → Run workflow**. Select the reviewed revision with passing CI. Download and extract the `voice-linux-arm64-<commit>` artifact to `dist/ec2-<commit>/` in the matching checkout. The manual workflow retains the artifact for three days. It does not publish to a registry, access AWS or replace the worker. Treat artifacts from public repositories as public.
+
+All paths use a Git snapshot limited to the Docker inputs. The builder checks Linux ARM64 and the source revision, starts Uvicorn under the container limits and checks health, signed TwiML and unsigned rejection. The smoke test uses temporary credentials generated locally, with demo mode disabled. It never opens a phone call, reads the admission ledger or tests Nova. On success, `dist/ec2-<commit>/` contains the tagged `voice.tar.gz`, the builder's platform, revision and image ID in `BUILD`, and `SHA256SUMS`. Preserve prior outputs separately before rebuilding the same revision.
+
+## Ship an update to the same host
+
+Use a non-root session for the correct account and the same source revision as the build. Check that CI passed. Set `revision` from the checkout, or use `revision=$(cat dist/ec2-source/REVISION)` in the portable kit. Compare the revision and archive checksum with the trusted build output. A checksum beside an archive alone cannot authenticate its source.
+
+```bash
+revision=$(git rev-parse HEAD)
+bundle="dist/ec2-$revision"
+(cd "$bundle" && shasum -a 256 -c SHA256SUMS && cat BUILD SHA256SUMS)
+```
+
+Stop if verification fails. The next command uploads the archive to S3 and uses Systems Manager to stage the image. It does not restart the service.
+
+```bash
+uv run --frozen python ops/ec2/upload.py "$bundle/voice.tar.gz"
+```
+
+The upload runs preflight with `APP_ENV=demo` and `DEMO_MODE_ENABLED=true`. It checks all four menu entries and reads the admission ledger before staging the new image ID. A failed preflight can leave an earlier staging ID in place. Continue only after success. Copy **Staged image ID** from this upload, including the `sha256:` prefix. Use the ID reported by the host, not the archive checksum.
+
+Before replacing the single worker, check for active telephone calls and recent admissions. Replacement interrupts any call in progress. The installer requires `--image` and rejects a different staged image before modifying service files or restarting. After a mismatch, identify which upload succeeded before proceeding.
+
+```bash
+printf 'Staged image ID from this upload: '
+IFS= read -r image
+uv run --frozen python ops/ec2/install.py --replace --image "$image"
 ```
 
 The installer runs a standalone Python 3.9+ script on the instance through Systems Manager. First installation requires an empty destination. `--replace` requires the previous launcher, environment file and unit. The installer checks both Docker images and confirms that `voice-demo` is running the image pinned by the installed `host.env`. If the container is stopped, missing or running another image, replacement stops before writing release files or restarting the service. Reconcile the running container and the installed configuration before retrying. Once the checks pass, the installer saves the previous files in `/var/lib/voice/pending-release` before changing the service. Avoid overlapping uploads or pruning local images during the rollout.
@@ -67,7 +97,7 @@ The installer allows 135 seconds for the candidate and another 135 for recovery 
 2. **VoiceDemoHost** uses `host.yml` with `CAPABILITY_IAM`. Supply a VPC with DNS and an internet gateway, an outbound-capable subnet with free private IPs, and a current Amazon Linux 2023 ARM64 AMI. Use an availability zone that offers t4g.micro. The instance profile has no account-wide administrator policy.
 3. **VoiceDemoEdge** uses `edge.yml` and the host outputs. Run `bash ops/ec2/edge-up.sh` once after the host is ready. CloudFront can take several minutes to create its VPC origin.
 4. **VoiceDemoAccess** uses `access.yml`. Supply the host security group and the actual service-managed CloudFront VPC origin group in the same VPC. No internet-wide ingress is needed.
-5. Create a Standard SecureString in Parameter Store at `/realtime-voice-agent/demo/twilio` with the live account's `account_sid` and `auth_token` as JSON fields. Use a secure input form. Never pass values on the command line. Build and upload as above, then run install.py without --replace for first installation.
+5. Create a Standard SecureString in Parameter Store at `/realtime-voice-agent/demo/twilio` with the live account's `account_sid` and `auth_token` as JSON fields. Use a secure input form. Never pass values on the command line. Build and upload as above, then run `install.py --image "$image"` without `--replace` for first installation.
 6. Verify the new hostname, the signed menu and media stream before setting the demo number to POST to `https://<distribution-hostname>/voice`. Keep signature validation enabled.
 
 ## Stop paying for compute

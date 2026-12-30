@@ -266,6 +266,8 @@ Terminal session records and aggregate completion logs contain observed input/ou
 
 ## Deployment
 
+You can [build and smoke-test the ARM64 worker](ops/ec2/README.md#prepare-the-arm64-worker-without-aws) without AWS credentials. The manual build produces a checksummed Docker archive. Upload and replacement are separate steps.
+
 The [single-instance EC2 deployment](ops/ec2/README.md) uses a CloudFront VPC origin and one ARM64 worker. It allows one active or reserved media session at a time. The role retrieves the Twilio signing configuration from Parameter Store at startup.
 
 Local Uvicorn plus a TLS tunnel is the shortest path for development. The optional CDK deployment uses exactly one ARM64 ECS/Fargate task (0.25 vCPU, 512 MiB) behind an Application Load Balancer and CloudFront, with Secrets Manager credentials, least-privilege task permissions, and non-root container execution. Container Insights is disabled; standard ECS service metrics and application metrics remain available. The single-task invariant makes process-local concurrency and caller-rate limits global; task autoscaling is intentionally disabled until a shared atomic lease store exists. The admission budget is durable independently of that invariant.

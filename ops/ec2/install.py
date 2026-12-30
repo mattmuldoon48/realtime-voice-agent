@@ -21,7 +21,7 @@ def output(stack: str, key: str) -> str:
     return next(str(row["OutputValue"]) for row in info["Outputs"] if row["OutputKey"] == key)
 
 
-def release_script(host: str, replace: bool) -> str:
+def release_script(host: str, replace: bool, image: str) -> str:
     if not re.fullmatch(r"d[a-z0-9]+[.]cloudfront[.]net", host):
         raise ValueError("Invalid CloudFront hostname")
     launcher = (ROOT / "serve.py").read_bytes()
@@ -30,20 +30,23 @@ def release_script(host: str, replace: bool) -> str:
 set -eu
 /usr/bin/python3 -I - <<'VOICE_RELEASE_PY'
 {(ROOT / "release.py").read_text()}
-install(Path("/"), {host!r}, {launcher!r}, {unit!r}, {replace}, {PHASE_SECONDS})
+install(Path("/"), {host!r}, {launcher!r}, {unit!r}, {replace}, {PHASE_SECONDS}, {image!r})
 VOICE_RELEASE_PY
 """
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", required=True, help="the exact image ID printed by upload.py")
     parser.add_argument(
         "--replace", action="store_true", help="restarts the existing voice service"
     )
     args = parser.parse_args()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image):
+        parser.error("Expected the sha256: image ID from a successful upload")
     target = output("VoiceDemoHost", "Instance")
     host = output("VoiceDemoEdge", "Domain")
-    script = release_script(host, args.replace)
+    script = release_script(host, args.replace, args.image)
     ssm = boto3.client("ssm", region_name="us-east-1")
     response = ssm.send_command(
         InstanceIds=[target],

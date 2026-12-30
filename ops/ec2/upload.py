@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import re
 import time
 from pathlib import Path
 
@@ -29,6 +30,10 @@ trap 'rm -f "$work/voice.tar.gz"; rmdir "$work"' EXIT
 cd "$work"
 aws s3 cp s3://{bucket}/{key} voice.tar.gz --region us-east-1 --only-show-errors
 echo '{digest}  voice.tar.gz' | sha256sum -c -
+install -d -m 700 /var/lib/voice
+# Concurrent loads would race to set the shared Docker tag before inspect.
+exec 9>/var/lib/voice/upload.lock
+flock -n 9 || exit 1
 loaded=$(docker load -i voice.tar.gz)
 echo "$loaded" | grep -Fx 'Loaded image: realtime-voice-agent:ec2'
 image=$(docker image inspect realtime-voice-agent:ec2 --format '{{{{.Id}}}}')
@@ -36,9 +41,9 @@ docker image inspect "$image" --format '{{{{.Architecture}}}}' | grep -x arm64
 docker run --rm --network host -e AWS_REGION=us-east-1 -e AWS_DEFAULT_REGION=us-east-1 \\
   -e NOVA_USE_EC2_ROLE=true -e APP_ENV=demo -e DEMO_MODE_ENABLED=true "$image" \\
   python -c 'from realtime_voice_agent.admin.cli import main; main()' preflight
-install -d -m 700 /var/lib/voice
 echo "$image" > /var/lib/voice/verified-image.tmp
 mv /var/lib/voice/verified-image.tmp /var/lib/voice/verified-image
+echo "VOICE_STAGED_IMAGE=$image"
 """
     ssm = boto3.client("ssm", region_name="us-east-1")
     response = ssm.send_command(
@@ -56,7 +61,15 @@ mv /var/lib/voice/verified-image.tmp /var/lib/voice/verified-image
         if result["Status"] in ("Pending", "InProgress", "Delayed"):
             continue
         if result["Status"] == "Success":
+            pins = re.findall(
+                r"^VOICE_STAGED_IMAGE=(sha256:[0-9a-f]{64})$",
+                result.get("StandardOutputContent", ""),
+                re.MULTILINE,
+            )
+            if len(pins) != 1:
+                raise RuntimeError("Missing or ambiguous preflight image ID. Do not install.")
             print("Archive verified, ARM64 image loaded, and preflight passed")
+            print(f"Staged image ID: {pins[0]}")
             return
         raise RuntimeError(f"Image load failed: {result['Status']}")
     raise TimeoutError("Check the SSM command before retrying")
